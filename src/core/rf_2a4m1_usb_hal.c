@@ -13,27 +13,17 @@
 
 /* file-local forward declarations */
 static inline uint32_t rf_2a4m1_round_up4(uint32_t x);
-static int  rf_2a4m1_mt7601u_calibrate(struct rf_2a4m1_hal *h, enum rf_2a4m1_hal_cal rf_2a4m1_what);
 static int  rf_2a4m1_mt7601u_set_channel(struct rf_2a4m1_hal *h, const struct rf_2a4m1_chan_def *c);
 static int  rf_2a4m1_mt7601u_set_key(struct rf_2a4m1_hal *h, uint8_t slot, const struct rf_2a4m1_key *k);
 static int  rf_2a4m1_mt7601u_set_lower_mac(struct rf_2a4m1_hal *h, const struct rf_2a4m1_lmac_cfg *cfg);
 static int  rf_2a4m1_mt7601u_set_rx_filter(struct rf_2a4m1_hal *h, uint32_t mask);
 static int  rf_2a4m1_mt7601u_set_sta(struct rf_2a4m1_hal *h, uint8_t wcid, const struct rf_2a4m1_sta_cfg *s);
 static int  rf_2a4m1_mt7601u_start(struct rf_2a4m1_hal *h, const struct rf_2a4m1_hal_cfg *cfg);
+static int rf_2a4m1_mt7601u_calibrate(struct rf_2a4m1_hal *h, enum rf_2a4m1_hal_cal what);
 static int rf_2a4m1_mt7601u_tx(struct rf_2a4m1_hal *h, struct rf_2a4m1_mpdu *m, const struct rf_2a4m1_tx_params *tp);
 static uint16_t rf_2a4m1_mt7601u_phy_type(uint8_t phy_mode);
 static uint16_t rf_2a4m1_mt7601u_rate_word(const struct rf_2a4m1_tx_params *tp);
 static void rf_2a4m1_mt7601u_stop(struct rf_2a4m1_hal *h);
-
-void rf_2a4m1_put_le16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
-
-void rf_2a4m1_put_le32(uint8_t *p, uint32_t v)
-{ p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24); }
-
-uint16_t rf_2a4m1_get_le16(const uint8_t *p) { return (uint16_t)(p[0] | (p[1] << 8)); }
-
-uint32_t rf_2a4m1_get_le32(const uint8_t *p)
-{ return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24); }
 
 static uint16_t rf_2a4m1_mt7601u_phy_type(uint8_t phy_mode)
 {
@@ -172,6 +162,30 @@ int rf_2a4m1_mt7601u_parse_rxwi(const uint8_t *rxwi, uint16_t rxwi_len,
 	 * dBm here is the negated code — a signed, dBm-DOMAIN best effort, not a calibrated value.
 	 * 1T1R silicon populates chain 0 only. SNR/freq_off are the raw snr/freq_off bytes. */
 	uint8_t gain = rxwi[RF_2A4M1_MT_RXWI_OFF_GAIN];
+	/* ⚠️ KNOWN WRONG, and known why. This is a gain-RELATIVE residual, not dBm.
+	 * Mainline (mt7601u/phy.c, mt7601u_phy_get_rssi) computes:
+	 *
+	 *   val  = 8;
+	 *   val -= lna[aux_lna][bw][lna_id];    // {-2, 15, 33} for bw20
+	 *   val -= FIELD_GET(MT_RXWI_GAIN_RSSI_VAL, gain);
+	 *   val -= ee->lna_gain;                // EEPROM
+	 *   val -= ee->rssi_offset[0];          // EEPROM
+	 *
+	 * We omit the +8, both EEPROM corrections, and -- decisively -- the LNA
+	 * GAIN TERM, even though lna_id is extracted just below into out->antenna
+	 * and then never used. Because the chip picks a LOW-gain LNA for a STRONG
+	 * signal, two frames received through different LNA settings are not on the
+	 * same scale: up to ~35 dB apart. That makes this number unusable for
+	 * comparing a near transmitter against a far one, which is exactly the
+	 * comparison §9 IT-241 tried to make (-14 vs -36 "dBm"); that reading is
+	 * retired, not merely doubted.
+	 *
+	 * NOT causal for the RX stall: in the kernel driver this value reaches only
+	 * cfg80211_inform_bss_frame, two dev_info lines and a diagnostic census --
+	 * nothing in the RX, AGC or rate path consumes it. Left unfixed on purpose
+	 * while a functional defect is open; fixing it also needs ee->lna_gain and
+	 * ee->rssi_offset, whose parsing is unverified.
+	 */
 	out->rssi    = (int8_t)-(int)(gain & RF_2A4M1_MT_RXWI_GAIN_RSSI_VAL_MASK);
 	out->rssi_chain[0] = out->rssi;       /* 1T1R: chain 0 carries the whole estimate */
 	out->snr     = (int8_t)rxwi[RF_2A4M1_MT_RXWI_OFF_SNR];
@@ -409,7 +423,33 @@ static int  rf_2a4m1_mt7601u_set_sta(struct rf_2a4m1_hal *h, uint8_t wcid, const
 
 static int  rf_2a4m1_mt7601u_set_rx_filter(struct rf_2a4m1_hal *h, uint32_t mask)            { (void)h; (void)mask; return 0; }
 
-static int  rf_2a4m1_mt7601u_calibrate(struct rf_2a4m1_hal *h, enum rf_2a4m1_hal_cal rf_2a4m1_what)            { (void)h; (void)rf_2a4m1_what; return 0; }
+static int rf_2a4m1_mt7601u_calibrate(struct rf_2a4m1_hal *h, enum rf_2a4m1_hal_cal what)
+{
+	struct rf_2a4m1_mt7601u_hal *mh = (struct rf_2a4m1_mt7601u_hal *)h;
+	int (*fn)(void *ctx);
+	int ret;
+
+	if (!mh || !mh->cal)
+		return -1;      /* no cal backend in this build — NOT "calibrated" */
+
+	switch (what) {
+	case RF_2A4M1_HAL_CAL_ALL:     fn = mh->cal->cycle;   break;
+	case RF_2A4M1_HAL_CAL_RF:      fn = mh->cal->rf;      break;
+	case RF_2A4M1_HAL_CAL_RX_DCOC: fn = mh->cal->rx_dcoc; break;
+	case RF_2A4M1_HAL_CAL_TX_LO:   fn = mh->cal->tx_lo;   break;
+	case RF_2A4M1_HAL_CAL_TEMP:    fn = mh->cal->temp;    break;
+	default:              return -1;
+	}
+	/* A backend that implements some legs and not others is normal and honest;
+	 * an absent leg is a refusal, never a silent success. */
+	if (!fn)
+		return -1;
+
+	ret = fn(mh->cal_ctx);
+	if (mh->cal_calls != 0xffffffffu)
+		mh->cal_calls++;
+	return ret;
+}
 
 static int  rf_2a4m1_mt7601u_set_lower_mac(struct rf_2a4m1_hal *h, const struct rf_2a4m1_lmac_cfg *cfg){ (void)h; (void)cfg; return 0; }
 
@@ -436,6 +476,7 @@ void rf_2a4m1_mt7601u_hal_init(struct rf_2a4m1_mt7601u_hal *mh)
 	mh->rf_2a4m1_hal.caps.max_mcs   = 7;               /* 1SS HT: MCS0..7 */
 	mh->rf_2a4m1_hal.caps.feat      = 0;               
 	mh->rf_2a4m1_hal.caps.n_links   = 1;
+	mh->rf_2a4m1_hal.caps.operational = true;   /* TX/RX/key/STA all implemented; on-silicon */
 	mh->rf_2a4m1_hal.caps.lower_mac_does_acks = true;  /* the MAC/BB auto-ACKs */
 	mh->rf_2a4m1_hal.caps.crypto_offload = true;       /* per-WCID HW key table (WEP/TKIP/CCMP) */
 	mh->rf_2a4m1_hal.caps.n_key_slots = 4;             /* 4 shared keys per BSS */

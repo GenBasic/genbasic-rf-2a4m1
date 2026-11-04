@@ -99,7 +99,20 @@ bool rf_2a4m1_ba_parse_addba_rsp(const uint8_t *body, size_t len, uint8_t *dialo
 	return true;
 }
 
-size_t rf_2a4m1_ba_originator_addba(struct ba_agreement *a, uint8_t *out, size_t cap,
+bool rf_2a4m1_ba_parse_delba(const uint8_t *body, size_t len, uint8_t *tid, bool *initiator,
+                    uint16_t *reason)
+{
+	if (!body || len < 6 ||
+	    body[0] != WLAN_ACTION_BLOCK_ACK || body[1] != WLAN_BA_ACTION_DELBA)
+		return false;
+	uint16_t param = rf_2a4m1_get_le16(body + 2);
+	if (tid)       *tid       = (uint8_t)((param & DELBA_PARAM_TID_MASK) >> DELBA_PARAM_TID_SHIFT);
+	if (initiator) *initiator = (param & DELBA_PARAM_INITIATOR) != 0;
+	if (reason)    *reason    = rf_2a4m1_get_le16(body + 4);
+	return true;
+}
+
+size_t rf_2a4m1_ba_originator_addba(struct rf_2a4m1_ba_agreement *a, uint8_t *out, size_t cap,
                            uint8_t dialog_token, uint8_t tid, bool amsdu, bool immediate,
                            uint16_t buf_size, uint16_t timeout, uint16_t ssn)
 {
@@ -109,7 +122,7 @@ size_t rf_2a4m1_ba_originator_addba(struct ba_agreement *a, uint8_t *out, size_t
 	                              buf_size, timeout, ssn);
 	if (!n)
 		return 0;
-	a->state        = BA_PENDING;
+	a->state        = RF_2A4M1_BA_PENDING;
 	a->tid          = tid;
 	a->dialog_token = dialog_token;
 	a->amsdu        = amsdu;
@@ -120,7 +133,7 @@ size_t rf_2a4m1_ba_originator_addba(struct ba_agreement *a, uint8_t *out, size_t
 	return n;
 }
 
-rf_2a4m1_s8021x_status rf_2a4m1_ba_originator_on_addba_rsp(struct ba_agreement *a, const uint8_t *body,
+rf_2a4m1_s8021x_status rf_2a4m1_ba_originator_on_addba_rsp(struct rf_2a4m1_ba_agreement *a, const uint8_t *body,
                                          size_t len)
 {
 	if (!a)
@@ -131,23 +144,65 @@ rf_2a4m1_s8021x_status rf_2a4m1_ba_originator_on_addba_rsp(struct ba_agreement *
 	if (!rf_2a4m1_ba_parse_addba_rsp(body, len, &dtok, &status, &tid, &amsdu, &immediate,
 	                        &buf_size, &timeout))
 		return RF_2A4M1_S8021X_ERR_INVAL;
-	if (a->state != BA_PENDING || dtok != a->dialog_token || tid != a->tid)
+	if (a->state != RF_2A4M1_BA_PENDING || dtok != a->dialog_token || tid != a->tid)
 		return RF_2A4M1_S8021X_ERR_STATE;
 	if (status != 0) {                      /* peer declined the agreement */
-		a->state = BA_IDLE;
+		a->state = RF_2A4M1_BA_IDLE;
 		return RF_2A4M1_S8021X_ERR_REJECTED;
 	}
 	/* Adopt the responder's negotiated-down parameters. */
 	a->amsdu     = amsdu;
 	a->immediate = immediate;
-	if (buf_size)                           /* responder may shrink the window */
+	if (buf_size) {                         /* responder may shrink the window */
+		/* buf_size is a 10-bit WIRE field (0..1023) and BA_MAX_WIN is 64, or 512 under
+		 * CONFIG_EHT — so a peer can answer with a window larger than the reorder buffer can
+		 * ever hold. ba_reorder_init clamps its own argument, which is why this is latent
+		 * rather than live; but the clamp belongs at BOTH points where a wire window enters
+		 * state, not only at the one that happens to index an array today. This is the exact
+		 * wire-bufsz-vs-array shape, one call away from being reachable. */
+		if (buf_size > BA_MAX_WIN)
+			buf_size = BA_MAX_WIN;
 		a->buf_size = buf_size;
+	}
 	a->timeout   = timeout;
-	a->state     = BA_ESTABLISHED;
+	a->state     = RF_2A4M1_BA_ESTABLISHED;
 	return RF_2A4M1_S8021X_OK;
 }
 
-size_t rf_2a4m1_ht_cap_build(uint8_t *out, size_t cap, const struct ht_cap *c)
+void rf_2a4m1_ba_reorder_init(struct rf_2a4m1_reorder_buf *rb, uint16_t ssn, uint16_t win_size,
+                     void (*deliver)(void *ctx, uint16_t sn), void *ctx)
+{
+	if (!rb)
+		return;
+	if (win_size == 0)          win_size = 1;
+	if (win_size > BA_MAX_WIN)  win_size = BA_MAX_WIN;
+	rb->win_start = (uint16_t)(ssn & 0x0fff);
+	rb->win_size  = win_size;
+	rb->deliver   = deliver;
+	rb->ctx       = ctx;
+	for (uint16_t i = 0; i < BA_MAX_WIN; i++) {
+		rb->present[i] = false;
+		rb->sn[i]      = 0;
+	}
+}
+
+void rf_2a4m1_ba_reorder_flush(struct rf_2a4m1_reorder_buf *rb)
+{
+	if (!rb)
+		return;
+	for (uint16_t i = 0; i < rb->win_size; i++) {
+		if (rb->present[i] && rb->deliver)
+			rb->deliver(rb->ctx, (uint16_t)((rb->win_start + i) & 0x0fff));
+	}
+	for (uint16_t i = 0; i < BA_MAX_WIN; i++) {
+		rb->present[i] = false;
+		rb->sn[i]      = 0;
+	}
+	/* WinStartB moves past everything flushed. */
+	rb->win_start = (uint16_t)((rb->win_start + rb->win_size) & 0x0fff);
+}
+
+size_t rf_2a4m1_ht_cap_build(uint8_t *out, size_t cap, const struct rf_2a4m1_ht_cap *c)
 {
 	if (!out || !c || cap < 2 + HT_CAP_BODY_LEN)
 		return 0;
@@ -163,7 +218,7 @@ size_t rf_2a4m1_ht_cap_build(uint8_t *out, size_t cap, const struct ht_cap *c)
 	return 2 + HT_CAP_BODY_LEN;
 }
 
-bool rf_2a4m1_ht_cap_parse(const uint8_t *body, uint8_t dlen, struct ht_cap *out)
+bool rf_2a4m1_ht_cap_parse(const uint8_t *body, uint8_t dlen, struct rf_2a4m1_ht_cap *out)
 {
 	if (!body || !out || dlen != HT_CAP_BODY_LEN)
 		return false;                        /* wrong length -> reject, no over-read */
@@ -176,7 +231,7 @@ bool rf_2a4m1_ht_cap_parse(const uint8_t *body, uint8_t dlen, struct ht_cap *out
 	return true;
 }
 
-size_t rf_2a4m1_ht_oper_build(uint8_t *out, size_t cap, const struct ht_oper *o)
+size_t rf_2a4m1_ht_oper_build(uint8_t *out, size_t cap, const struct rf_2a4m1_ht_oper *o)
 {
 	if (!out || !o || cap < 2 + HT_OPER_BODY_LEN)
 		return 0;
@@ -189,7 +244,7 @@ size_t rf_2a4m1_ht_oper_build(uint8_t *out, size_t cap, const struct ht_oper *o)
 	return 2 + HT_OPER_BODY_LEN;
 }
 
-bool rf_2a4m1_ht_oper_parse(const uint8_t *body, uint8_t dlen, struct ht_oper *out)
+bool rf_2a4m1_ht_oper_parse(const uint8_t *body, uint8_t dlen, struct rf_2a4m1_ht_oper *out)
 {
 	if (!body || !out || dlen != HT_OPER_BODY_LEN)
 		return false;

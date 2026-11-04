@@ -32,14 +32,16 @@ static int rf_2a4m1_tdls_bcmp(const uint8_t *a, const uint8_t *b, size_t n)
 
 size_t rf_2a4m1_tdls_link_id_build(uint8_t *out, size_t cap, const struct rf_2a4m1_tdls_link_id *l)
 {
-	if (!out || !l || cap < 2 + RF_2A4M1_TDLS_LINK_ID_BODY)
+	if (!out || !l)
 		return 0;
-	out[0] = RF_2A4M1_TDLS_EID_LINK_ID;
-	out[1] = RF_2A4M1_TDLS_LINK_ID_BODY;
-	memcpy(&out[2], l->bssid.a, RF_2A4M1_ETH_ALEN);
-	memcpy(&out[8], l->init_addr.a, RF_2A4M1_ETH_ALEN);
-	memcpy(&out[14], l->resp_addr.a, RF_2A4M1_ETH_ALEN);
-	return 2 + RF_2A4M1_TDLS_LINK_ID_BODY;
+	struct rf_2a4m1_wr w;
+	rf_2a4m1_wr_init(&w, out, cap);
+	rf_2a4m1_wr_u8(&w, RF_2A4M1_TDLS_EID_LINK_ID);
+	rf_2a4m1_wr_u8(&w, RF_2A4M1_TDLS_LINK_ID_BODY);
+	rf_2a4m1_wr_bytes(&w, l->bssid.a, RF_2A4M1_ETH_ALEN);
+	rf_2a4m1_wr_bytes(&w, l->init_addr.a, RF_2A4M1_ETH_ALEN);
+	rf_2a4m1_wr_bytes(&w, l->resp_addr.a, RF_2A4M1_ETH_ALEN);
+	return rf_2a4m1_wr_done(&w);
 }
 
 bool rf_2a4m1_tdls_link_id_parse(const uint8_t *ie, size_t len, struct rf_2a4m1_tdls_link_id *l)
@@ -66,13 +68,15 @@ bool rf_2a4m1_tdls_link_id_parse(const uint8_t *ie, size_t len, struct rf_2a4m1_
 
 size_t rf_2a4m1_tdls_tie_build(uint8_t *out, size_t cap, uint32_t key_lifetime)
 {
-	if (!out || cap < 2 + RF_2A4M1_TDLS_TIE_BODY)
+	if (!out)
 		return 0;
-	out[0] = RF_2A4M1_TDLS_EID_TIMEOUT_INTERVAL;
-	out[1] = RF_2A4M1_TDLS_TIE_BODY;
-	out[2] = RF_2A4M1_TDLS_TIE_TYPE_KEY_LIFETIME;
-	rf_2a4m1_tdls_put_le32(&out[3], key_lifetime);
-	return 2 + RF_2A4M1_TDLS_TIE_BODY;
+	struct rf_2a4m1_wr w;
+	rf_2a4m1_wr_init(&w, out, cap);
+	rf_2a4m1_wr_u8(&w, RF_2A4M1_TDLS_EID_TIMEOUT_INTERVAL);
+	rf_2a4m1_wr_u8(&w, RF_2A4M1_TDLS_TIE_BODY);
+	rf_2a4m1_wr_u8(&w, RF_2A4M1_TDLS_TIE_TYPE_KEY_LIFETIME);
+	rf_2a4m1_wr_le32(&w, key_lifetime);
+	return rf_2a4m1_wr_done(&w);
 }
 
 bool rf_2a4m1_tdls_tie_parse(const uint8_t *ie, size_t len, uint32_t *key_lifetime)
@@ -99,16 +103,20 @@ bool rf_2a4m1_tdls_tie_parse(const uint8_t *ie, size_t len, uint32_t *key_lifeti
 
 size_t rf_2a4m1_tdls_ftie_build(uint8_t *out, size_t cap, const struct rf_2a4m1_tdls_ftie *f)
 {
-	if (!out || !f || cap < 2 + RF_2A4M1_TDLS_FTIE_FIXED)
+	if (!out || !f)
 		return 0;
-	out[0] = RF_2A4M1_TDLS_EID_FTIE;
-	out[1] = RF_2A4M1_TDLS_FTIE_FIXED;
-	out[2] = 0;                         /* MIC Control: Reserved */
-	out[3] = 0;                         /* MIC Control: Element Count (unused by TDLS) */
-	memcpy(&out[4], f->mic, RF_2A4M1_TDLS_MIC_LEN);
-	memcpy(&out[20], f->anonce, RF_2A4M1_TDLS_NONCE_LEN);
-	memcpy(&out[52], f->snonce, RF_2A4M1_TDLS_NONCE_LEN);
-	return 2 + RF_2A4M1_TDLS_FTIE_FIXED;
+	/* The FTIE MIC field is copied verbatim from f->mic (computed by tdls_ftie_mic); this
+	 * builder only serializes bytes — no crypto. */
+	struct rf_2a4m1_wr w;
+	rf_2a4m1_wr_init(&w, out, cap);
+	rf_2a4m1_wr_u8(&w, RF_2A4M1_TDLS_EID_FTIE);
+	rf_2a4m1_wr_u8(&w, RF_2A4M1_TDLS_FTIE_FIXED);
+	rf_2a4m1_wr_u8(&w, 0);                       /* MIC Control: Reserved */
+	rf_2a4m1_wr_u8(&w, 0);                       /* MIC Control: Element Count (unused by TDLS) */
+	rf_2a4m1_wr_bytes(&w, f->mic, RF_2A4M1_TDLS_MIC_LEN);
+	rf_2a4m1_wr_bytes(&w, f->anonce, RF_2A4M1_TDLS_NONCE_LEN);
+	rf_2a4m1_wr_bytes(&w, f->snonce, RF_2A4M1_TDLS_NONCE_LEN);
+	return rf_2a4m1_wr_done(&w);
 }
 
 bool rf_2a4m1_tdls_ftie_parse(const uint8_t *ie, size_t len, struct rf_2a4m1_tdls_ftie *f)
@@ -248,20 +256,22 @@ size_t rf_2a4m1_tdls_setup_resp_build(uint8_t *out, size_t cap, const struct rf_
 {
 	if (!out || !r)
 		return 0;
-	size_t p = rf_2a4m1_tdls_put_enc_hdr(out, cap, RF_2A4M1_TDLS_ACT_SETUP_RESP);
-	if (!p)
+	/* AP-encap prefix then Status(2) Dialog Token(1) Capability(2) FTIE TIE LinkID — each element
+	 * builder folded into the live tail; enc-hdr + old cap<N prologues fold into the cursor. */
+	struct rf_2a4m1_wr w;
+	rf_2a4m1_wr_init(&w, out, cap);
+	size_t h = rf_2a4m1_tdls_put_enc_hdr(rf_2a4m1_wr_tail(&w), rf_2a4m1_wr_avail(&w), RF_2A4M1_TDLS_ACT_SETUP_RESP);
+	if (!h)
 		return 0;
-	/* Status(2) Dialog Token(1) Capability(2) FTIE TIE LinkID */
-	if (cap < p + 5)
-		return 0;
-	rf_2a4m1_tdls_put_le16(&out[p], r->status);             p += 2;
-	out[p++] = r->dialog_token;
-	rf_2a4m1_tdls_put_le16(&out[p], r->cap_info);           p += 2;
+	rf_2a4m1_wr_advance(&w, h);
+	rf_2a4m1_wr_le16(&w, r->status);
+	rf_2a4m1_wr_u8(&w, r->dialog_token);
+	rf_2a4m1_wr_le16(&w, r->cap_info);
 	size_t n;
-	n = rf_2a4m1_tdls_ftie_build(&out[p], cap - p, &r->ftie);       if (!n) return 0; p += n;
-	n = rf_2a4m1_tdls_tie_build(&out[p], cap - p, r->key_lifetime); if (!n) return 0; p += n;
-	n = rf_2a4m1_tdls_link_id_build(&out[p], cap - p, &r->lid);     if (!n) return 0; p += n;
-	return p;
+	n = rf_2a4m1_tdls_ftie_build(rf_2a4m1_wr_tail(&w), rf_2a4m1_wr_avail(&w), &r->ftie);       if (!n) return 0; rf_2a4m1_wr_advance(&w, n);
+	n = rf_2a4m1_tdls_tie_build(rf_2a4m1_wr_tail(&w), rf_2a4m1_wr_avail(&w), r->key_lifetime); if (!n) return 0; rf_2a4m1_wr_advance(&w, n);
+	n = rf_2a4m1_tdls_link_id_build(rf_2a4m1_wr_tail(&w), rf_2a4m1_wr_avail(&w), &r->lid);     if (!n) return 0; rf_2a4m1_wr_advance(&w, n);
+	return rf_2a4m1_wr_done(&w);
 }
 
 bool rf_2a4m1_tdls_setup_resp_parse(const uint8_t *in, size_t len, struct rf_2a4m1_tdls_setup_resp *r)
@@ -301,19 +311,21 @@ size_t rf_2a4m1_tdls_setup_confirm_build(uint8_t *out, size_t cap, const struct 
 {
 	if (!out || !r)
 		return 0;
-	size_t p = rf_2a4m1_tdls_put_enc_hdr(out, cap, RF_2A4M1_TDLS_ACT_SETUP_CONFIRM);
-	if (!p)
+	/* AP-encap prefix then Status(2) Dialog Token(1) FTIE TIE LinkID — each element builder folded
+	 * into the live tail; enc-hdr + old cap<N prologues fold into the cursor. */
+	struct rf_2a4m1_wr w;
+	rf_2a4m1_wr_init(&w, out, cap);
+	size_t h = rf_2a4m1_tdls_put_enc_hdr(rf_2a4m1_wr_tail(&w), rf_2a4m1_wr_avail(&w), RF_2A4M1_TDLS_ACT_SETUP_CONFIRM);
+	if (!h)
 		return 0;
-	/* Status(2) Dialog Token(1) FTIE TIE LinkID */
-	if (cap < p + 3)
-		return 0;
-	rf_2a4m1_tdls_put_le16(&out[p], r->status);             p += 2;
-	out[p++] = r->dialog_token;
+	rf_2a4m1_wr_advance(&w, h);
+	rf_2a4m1_wr_le16(&w, r->status);
+	rf_2a4m1_wr_u8(&w, r->dialog_token);
 	size_t n;
-	n = rf_2a4m1_tdls_ftie_build(&out[p], cap - p, &r->ftie);       if (!n) return 0; p += n;
-	n = rf_2a4m1_tdls_tie_build(&out[p], cap - p, r->key_lifetime); if (!n) return 0; p += n;
-	n = rf_2a4m1_tdls_link_id_build(&out[p], cap - p, &r->lid);     if (!n) return 0; p += n;
-	return p;
+	n = rf_2a4m1_tdls_ftie_build(rf_2a4m1_wr_tail(&w), rf_2a4m1_wr_avail(&w), &r->ftie);       if (!n) return 0; rf_2a4m1_wr_advance(&w, n);
+	n = rf_2a4m1_tdls_tie_build(rf_2a4m1_wr_tail(&w), rf_2a4m1_wr_avail(&w), r->key_lifetime); if (!n) return 0; rf_2a4m1_wr_advance(&w, n);
+	n = rf_2a4m1_tdls_link_id_build(rf_2a4m1_wr_tail(&w), rf_2a4m1_wr_avail(&w), &r->lid);     if (!n) return 0; rf_2a4m1_wr_advance(&w, n);
+	return rf_2a4m1_wr_done(&w);
 }
 
 bool rf_2a4m1_tdls_setup_confirm_parse(const uint8_t *in, size_t len, struct rf_2a4m1_tdls_setup_confirm *r)
@@ -478,6 +490,7 @@ size_t rf_2a4m1_tdls_on_setup_resp(struct rf_2a4m1_tdls_peer *p, const uint8_t *
 	memcpy(probe.tpk, tpk, RF_2A4M1_TDLS_TPK_LEN);
 	uint8_t expect[RF_2A4M1_TDLS_MIC_LEN];
 	rf_2a4m1_tdls_frame_mic(&probe, &resp.ftie, &resp.lid, resp.key_lifetime, RF_2A4M1_TDLS_MIC_SEQ_RESP, expect);
+	rf_2a4m1_crypto_wipe(probe.tpk, sizeof probe.tpk);        /* never leave TPK on the stack */
 	if (!rf_2a4m1_crypto_ct_eq(expect, resp.ftie.mic, RF_2A4M1_TDLS_MIC_LEN)) {
 		rf_2a4m1_crypto_wipe(tpk, sizeof tpk);
 		return 0;                                    /* bad MIC — reject, state UNCHANGED */
@@ -554,7 +567,11 @@ bool rf_2a4m1_tdls_on_teardown(struct rf_2a4m1_tdls_peer *p, const uint8_t *in, 
 		if (!rf_2a4m1_crypto_ct_eq(expect, td.ftie.mic, RF_2A4M1_TDLS_MIC_LEN))
 			return false;                        /* bad MIC — reject, state UNCHANGED */
 	}
-	p->state = RF_2A4M1_TDLS_TEARDOWN;
+	rf_2a4m1_crypto_wipe(p->tpk, sizeof p->tpk);
+	rf_2a4m1_crypto_wipe(p->snonce, sizeof p->snonce);
+	rf_2a4m1_crypto_wipe(p->anonce, sizeof p->anonce);
+	p->have_tpk = false;
+	p->state = RF_2A4M1_TDLS_IDLE;
 	return true;
 }
 

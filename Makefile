@@ -21,8 +21,8 @@ modules:
 clean:
 	$(MAKE) -C $(KDIR) M=$(PWD) clean
 
-# Propagate the VERSION file into dkms.conf's PACKAGE_VERSION and the driver's
-# MODULE_VERSION header. (Regenerator added with the driver source.)
+# The VERSION file is the single source of truth for dkms.conf's PACKAGE_VERSION
+# and the driver's MODULE_VERSION header.
 version:
 	@echo "VERSION = $(VERSION)"
 

@@ -67,15 +67,15 @@ size_t rf_2a4m1_pmf_rsne_build(uint8_t *out, size_t cap, uint16_t rsn_caps, uint
 	uint8_t *p = out;
 	*p++ = RF_2A4M1_PMF_EID_RSN;
 	*p++ = (uint8_t)body;
-	rf_2a4m1_pmf_put_le16(p, 1); p += 2;                         /* Version = 1 */
+	rf_2a4m1_put_le16(p, 1); p += 2;                         /* Version = 1 */
 	memcpy(p, RF_2A4M1_RSN_OUI, 3); p[3] = RF_2A4M1_RSN_CIPHER_CCMP128; p += 4;   /* Group Data Cipher = CCMP */
-	rf_2a4m1_pmf_put_le16(p, 1); p += 2;                         /* Pairwise Cipher Suite Count = 1 */
+	rf_2a4m1_put_le16(p, 1); p += 2;                         /* Pairwise Cipher Suite Count = 1 */
 	memcpy(p, RF_2A4M1_RSN_OUI, 3); p[3] = RF_2A4M1_RSN_CIPHER_CCMP128; p += 4;   /* Pairwise = CCMP */
-	rf_2a4m1_pmf_put_le16(p, 1); p += 2;                         /* AKM Suite Count = 1 */
+	rf_2a4m1_put_le16(p, 1); p += 2;                         /* AKM Suite Count = 1 */
 	memcpy(p, RF_2A4M1_RSN_OUI, 3); p[3] = akm; p += 4;          /* AKM (PSK/SAE/OWE) */
-	rf_2a4m1_pmf_put_le16(p, rsn_caps); p += 2;                  /* RSN Capabilities (MFPC/MFPR) */
+	rf_2a4m1_put_le16(p, rsn_caps); p += 2;                  /* RSN Capabilities (MFPC/MFPR) */
 	if (mfp) {
-		rf_2a4m1_pmf_put_le16(p, 0); p += 2;                 /* PMKID Count = 0 */
+		rf_2a4m1_put_le16(p, 0); p += 2;                 /* PMKID Count = 0 */
 		memcpy(p, RF_2A4M1_RSN_OUI, 3); p[3] = RF_2A4M1_RSN_CIPHER_BIP_CMAC; p += 4; /* Group Mgmt = BIP */
 	}
 	return total;
@@ -104,21 +104,21 @@ bool rf_2a4m1_pmf_rsne_parse(const uint8_t *ie, size_t len, uint16_t *rsn_caps, 
 	rem -= 4; b += 4;
 	/* Pairwise Cipher Suite Count (2) + list. */
 	if (rem < 2) return true;
-	uint16_t pw = rf_2a4m1_pmf_get_le16(b); rem -= 2; b += 2;
+	uint16_t pw = rf_2a4m1_get_le16(b); rem -= 2; b += 2;
 	if ((size_t)pw * 4 > rem) return false;            /* declared list overruns */
 	rem -= (size_t)pw * 4; b += (size_t)pw * 4;
 	/* AKM Suite Count (2) + list. */
 	if (rem < 2) return true;
-	uint16_t akm = rf_2a4m1_pmf_get_le16(b); rem -= 2; b += 2;
+	uint16_t akm = rf_2a4m1_get_le16(b); rem -= 2; b += 2;
 	if ((size_t)akm * 4 > rem) return false;
 	rem -= (size_t)akm * 4; b += (size_t)akm * 4;
 	/* RSN Capabilities (2). */
 	if (rem < 2) return true;
-	if (rsn_caps) *rsn_caps = rf_2a4m1_pmf_get_le16(b);
+	if (rsn_caps) *rsn_caps = rf_2a4m1_get_le16(b);
 	rem -= 2; b += 2;
 	/* PMKID Count (2) + list, then the Group Management Cipher Suite (4) — the PMF marker. */
 	if (rem < 2) return true;
-	uint16_t np = rf_2a4m1_pmf_get_le16(b); rem -= 2; b += 2;
+	uint16_t np = rf_2a4m1_get_le16(b); rem -= 2; b += 2;
 	if ((size_t)np * 16 > rem) return false;
 	rem -= (size_t)np * 16; b += (size_t)np * 16;
 	if (rem >= 4) {
@@ -194,11 +194,54 @@ void rf_2a4m1_pmf_igtk_install(struct rf_2a4m1_pmf_igtk *k, const uint8_t igtk[R
 {
 	if (!k)
 		return;
+	/* Re-installing the SAME IGTK must NOT roll the replay counters back: doing so reopens
+	 * the BIP replay window (the CVE-2017-13080 group-key reinstallation class). An attacker
+	 * who withholds M4 makes the AP retransmit a genuine M3 -- with a fresh EAPOL replay
+	 * counter, so the M3 replay check does not stop it -- and each retransmission would reset
+	 * ipn_rx, letting previously-seen protected group frames verify again.
+	 *
+	 * This mirrors sme_install_data_key()'s TK comparison (src/core/sme/connect.c). The guard
+	 * belongs HERE rather than at the callers: of the six call sites only the WNM-Sleep one
+	 * checked before calling, leaving the primary 4-way M3 IGTK/BIGTK paths and both HAL M3
+	 * paths exposed. Guarding the installer covers all of them at once. */
+	if (k->installed && k->key_id == key_id &&
+	    rf_2a4m1_crypto_ct_eq(k->rf_2a4m1_key, igtk, RF_2A4M1_BIP_IGTK_LEN))
+		return;                          /* same key re-installed -> keep the replay state */
 	memcpy(k->rf_2a4m1_key, igtk, RF_2A4M1_BIP_IGTK_LEN);
 	k->key_id = key_id;
 	k->ipn_tx = ipn_start;
 	k->ipn_rx = ipn_start;
 	k->installed = true;
+}
+
+void rf_2a4m1_pmf_igtk_wipe(struct rf_2a4m1_pmf_igtk *k)
+{
+	if (!k)
+		return;
+	/* CONTRACT C2 (): the IGTK is RESIDENT — it is installed
+	 * once from the 4-way M3 (or a WNM-Sleep exit) and then lives for the whole association,
+	 * which is exactly why nothing was erasing it. crypto_wipe(), not memset(): at a teardown
+	 * site the struct is not read again, so a plain clear is a dead store the optimizer may
+	 * elide, leaving the integrity group key in memory after the association it belonged to
+	 * is gone (the same reasoning bond.c states for the LTK).
+	 *
+	 * LIFETIME — why this is safe at a teardown site and would NOT be earlier. The IGTK's
+	 * consumers are pmf_group_protect() (TX) and pmf_group_verify() (RX), and the RX one is
+	 * the sharp case: a group-addressed Deauth/Disassoc is itself BIP-protected, so the frame
+	 * that CAUSES the teardown needs the key to be verified. rx_robust_mgmt() (src/core/sme/
+	 * connect.c) runs pmf_group_verify() first and only then, on BIP_OK, tears the association
+	 * down — so a wipe at the teardown site is strictly after the last verification that could
+	 * need it. Wiping on, say, "MFP went inactive" or at the top of the RX path would break
+	 * exactly that frame.
+	 *
+	 * The counters go with the key. They are meaningless without it (a fresh install seeds
+	 * both from the KDE's IPN), and leaving ipn_rx behind a wiped key would let a later
+	 * install be judged against a replay high-water mark from a different key. */
+	rf_2a4m1_crypto_wipe(k->rf_2a4m1_key, RF_2A4M1_BIP_IGTK_LEN);
+	k->key_id = 0;
+	k->ipn_tx = 0;
+	k->ipn_rx = 0;
+	k->installed = false;
 }
 
 static void rf_2a4m1_ipn_be(uint8_t out[RF_2A4M1_BIP_IPN_LEN], uint64_t v)
@@ -226,7 +269,24 @@ int rf_2a4m1_pmf_group_verify(struct rf_2a4m1_pmf_igtk *k, const uint8_t *frame,
 {
 	if (!k || !k->installed)
 		return RF_2A4M1_BIP_ERR_MALFORMED;
-	return rf_2a4m1_bip_mmie_verify(frame, len, k->rf_2a4m1_key, &k->ipn_rx, NULL);
+	/* The MMIE names the KeyID the sender used. bip_mmie_verify only PARSES it -- it is handed key
+	 * BYTES and cannot know which slot they came from -- so the comparison has to happen here, the
+	 * layer that chose the key. Discarding it (this passed NULL) meant no IGTK/BIGTK slot
+	 * separation: a frame protected under one slot verified against whichever slot the caller
+	 * happened to pass, which is exactly the ambiguity a rotation introduces.
+	 *
+	 * Verify against a SCRATCH replay counter and commit only on full success. Checking the KeyID
+	 * after bip_mmie_verify returned would reject the frame but leave k->ipn_rx already advanced --
+	 * a state mutation on a frame we are refusing, which is the very shape being fixed here. */
+	uint64_t ipn = k->ipn_rx;
+	uint16_t mmie_kid = 0;
+	int r = rf_2a4m1_bip_mmie_verify(frame, len, k->rf_2a4m1_key, &ipn, &mmie_kid);
+	if (r != RF_2A4M1_BIP_OK)
+		return r;
+	if (mmie_kid != k->key_id)
+		return RF_2A4M1_BIP_ERR_MALFORMED;      /* right key bytes, wrong slot — refuse, counter untouched */
+	k->ipn_rx = ipn;
+	return RF_2A4M1_BIP_OK;
 }
 
 size_t rf_2a4m1_pmf_build_protected_mgmt(struct rf_2a4m1_pmf_igtk *k, uint8_t *out, size_t cap, uint8_t subtype,
@@ -237,12 +297,12 @@ size_t rf_2a4m1_pmf_build_protected_mgmt(struct rf_2a4m1_pmf_igtk *k, uint8_t *o
 		return 0;
 	uint8_t hdr[RF_2A4M1_BIP_MGMT_HDR_LEN];
 	uint16_t fc = (uint16_t)((RF_2A4M1_FC_TYPE_MGMT << 2) | ((subtype & 0xf) << 4));  /* mgmt, subtype */
-	rf_2a4m1_pmf_put_le16(&hdr[0], fc);
+	rf_2a4m1_put_le16(&hdr[0], fc);
 	hdr[2] = 0; hdr[3] = 0;                          /* Duration */
 	memcpy(&hdr[4],  da->a,    RF_2A4M1_ETH_ALEN);            /* A1 = DA (group for BIP) */
 	memcpy(&hdr[10], sa->a,    RF_2A4M1_ETH_ALEN);            /* A2 = SA */
 	memcpy(&hdr[16], bssid->a, RF_2A4M1_ETH_ALEN);            /* A3 = BSSID */
-	rf_2a4m1_pmf_put_le16(&hdr[22], seq_ctrl);                /* SeqCtl */
+	rf_2a4m1_put_le16(&hdr[22], seq_ctrl);                /* SeqCtl */
 	return rf_2a4m1_pmf_group_protect(k, out, cap, hdr, body, body_len);
 }
 
@@ -252,7 +312,7 @@ size_t rf_2a4m1_pmf_sa_query_build(uint8_t *out, size_t cap, uint8_t action, uin
 		return 0;
 	out[0] = RF_2A4M1_PMF_ACTION_SA_QUERY;          /* Category = 8 */
 	out[1] = action;                       /* Action = 0 (Request) / 1 (Response) */
-	rf_2a4m1_pmf_put_le16(&out[2], trans_id);       /* Transaction Identifier (echoed verbatim) */
+	rf_2a4m1_put_le16(&out[2], trans_id);       /* Transaction Identifier (echoed verbatim) */
 	return RF_2A4M1_PMF_SA_QUERY_LEN;
 }
 
@@ -263,7 +323,7 @@ bool rf_2a4m1_pmf_sa_query_parse(const uint8_t *in, size_t len, uint8_t *action,
 	if (in[1] != RF_2A4M1_PMF_SA_QUERY_REQUEST && in[1] != RF_2A4M1_PMF_SA_QUERY_RESPONSE)
 		return false;
 	if (action)   *action = in[1];
-	if (trans_id) *trans_id = rf_2a4m1_pmf_get_le16(&in[2]);
+	if (trans_id) *trans_id = rf_2a4m1_get_le16(&in[2]);
 	return true;
 }
 
@@ -280,13 +340,25 @@ void rf_2a4m1_pmf_sa_query_init(struct rf_2a4m1_pmf_sa_query *q, unsigned max_re
 	q->elapsed = 0;
 }
 
-size_t rf_2a4m1_pmf_sa_query_start(struct rf_2a4m1_pmf_sa_query *q, uint8_t *out, size_t cap)
+size_t rf_2a4m1_pmf_sa_query_start(struct rf_2a4m1_pmf_sa_query *q, uint8_t *out, size_t cap, uint16_t tid)
 {
 	if (!q)
 		return 0;
-	q->trans_id = q->next_tid++;
-	if (q->next_tid == 0)                  /* keep the id non-zero (cosmetic) */
-		q->next_tid = 1;
+	/* The transaction id comes from the CALLER, and that caller is INSIDE the core
+	 * (connect.c's sa_query_gen_tid), which is where C1 permits key/unpredictability
+	 * material to be passed in — this module is a codec + retry FSM and keeps no entropy
+	 * dependency of its own. It used to be a sequential counter from 1, which an attacker
+	 * who cannot HEAR our Request could simply predict and answer. (Against an attacker who
+	 * CAN hear it, the id is visible on the air and unpredictability buys nothing -- what
+	 * stops that attacker is the source binding in sme_demux, which already refuses an SA
+	 * Query Response from a non-peer.)
+	 *
+	 * `next_tid` is maintained for diagnostics only. It is NOT a fallback source of ids: as
+	 * of R11.3r the core refuses to start a Query it cannot give an unpredictable id, rather
+	 * than emitting trans_id+1 and reporting a defence it does not have. Do not resurrect a
+	 * caller that passes q->next_tid. */
+	q->trans_id = tid ? tid : 1;           /* keep the id non-zero */
+	q->next_tid = (uint16_t)(q->trans_id + 1);
 	q->state = RF_2A4M1_PMF_SA_QUERY_PENDING;
 	q->retries = 1;
 	q->elapsed = 0;
@@ -357,7 +429,7 @@ static size_t rf_2a4m1_kde_find(const uint8_t *kd, size_t len, const uint8_t oui
 size_t rf_2a4m1_pmf_bigtk_kde_build(uint8_t *out, size_t cap, const uint8_t bigtk[RF_2A4M1_BIP_IGTK_LEN],
                            uint16_t key_id, uint64_t bipn)
 {
-	/* dd len 00-0f-ac 0a KeyID(2,LE) BIPN(6,LE) BIGTK(16): body = OUI(3)+dt(1)+2+6+16 = 28. */
+	/* dd len 00-0f-ac 0e KeyID(2,LE) BIPN(6,LE) BIGTK(16): body = OUI(3)+dt(1)+2+6+16 = 28. */
 	if (!out || cap < 30)
 		return 0;
 	out[0] = 0xdd;
@@ -450,20 +522,75 @@ bool rf_2a4m1_pmf_oci_kde_find(const uint8_t *kd, size_t len, struct rf_2a4m1_pm
 	return true;
 }
 
+bool rf_2a4m1_pmf_oci_freq_mhz(uint8_t op_class, uint8_t chan, int *freq_mhz)
+{
+	/* 802.11-2020 Table E-4, 2.4 GHz band only — the band MT7601U (1x1 802.11n, 2.4 GHz) can
+	 * ever operate in. Anything else is NOT declared here, so it reports "cannot interpret" and
+	 * pmf_ocv_verify() falls back to strict equality rather than guessing a frequency: a wrong
+	 * guess would be an OCV bypass, a refusal is only ever a refused association. */
+	int f;
+
+	if (!freq_mhz)
+		return false;
+	switch (op_class) {
+	case 81:                                   /* 1-13, 20 MHz */
+		if (chan < 1 || chan > 13)
+			return false;
+		f = 2407 + 5 * (int)chan;
+		break;
+	case 82:                                   /* Japan: channel 14 only */
+		if (chan != 14)
+			return false;
+		f = 2484;
+		break;
+	case 83:                                   /* Japan: 1-11, 20 MHz */
+		if (chan < 1 || chan > 11)
+			return false;
+		f = 2407 + 5 * (int)chan;
+		break;
+	case 84:                                   /* Japan: 1-11, 40 MHz — never our width today */
+		if (chan < 1 || chan > 11)
+			return false;
+		f = 2407 + 5 * (int)chan;
+		break;
+	default:
+		return false;
+	}
+	*freq_mhz = f;
+	return true;
+}
+
 bool rf_2a4m1_pmf_ocv_verify(const struct rf_2a4m1_pmf_oci *peer_oci, const struct rf_2a4m1_pmf_oci *local_chan)
 {
 	if (!peer_oci || !local_chan)
 		return false;
-	/* §12.2.9: the operating class + primary channel must match. The frequency-segment-1 channel
-	 * must match when either side is nonzero (a wide 80+80/160 MHz operating channel). */
-	if (peer_oci->op_class != local_chan->op_class)
-		return false;
-	if (peer_oci->prim_chan != local_chan->prim_chan)
-		return false;
+	/* The frequency-segment-1 channel must match when either side is nonzero (a wide
+	 * 80+80/160 MHz operating channel). Checked first: it is a plain field, no interpretation. */
 	if ((peer_oci->seg1_freq || local_chan->seg1_freq) &&
 	    peer_oci->seg1_freq != local_chan->seg1_freq)
 		return false;
-	return true;
+	/* Strict identity — the same operating class AND the same channel number. */
+	if (peer_oci->op_class == local_chan->op_class &&
+	    peer_oci->prim_chan == local_chan->prim_chan)
+		return true;
+	/* The one relaxation: the same CHANNEL named by two different 2.4 GHz operating classes.
+	 * 802.11-2020 Annex E assigns one 2.4 GHz channel to several classes (1-13 in 81, 1-11 in
+	 * 83), and each side derives the class from its own regulatory domain — hostapd's
+	 * ocv_derive_all_parameters() compares FREQUENCIES for exactly this reason. Comparing class
+	 * numbers alone therefore rejects valid OCI octets and breaks the association, which is not
+	 * what a validation check is for. Both sides must interpret, and to the SAME frequency; a
+	 * class this port does not declare (any 5 GHz class, for instance) never reaches here as an
+	 * acceptance — it falls through to the reject below, so the cross-band relay the suite
+	 * asserts on stays refused. */
+	{
+		int pf = 0, lf = 0;
+
+		if (rf_2a4m1_pmf_oci_freq_mhz(peer_oci->op_class, peer_oci->prim_chan, &pf) &&
+		    rf_2a4m1_pmf_oci_freq_mhz(local_chan->op_class, local_chan->prim_chan, &lf) &&
+		    pf == lf && peer_oci->prim_chan == local_chan->prim_chan)
+			return true;
+	}
+	return false;
 }
 
 size_t rf_2a4m1_pmf_td_kde_build(uint8_t *out, size_t cap, uint8_t bitmap)

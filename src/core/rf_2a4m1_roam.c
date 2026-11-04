@@ -90,6 +90,9 @@ bool rf_2a4m1_ft_derive_pmk_r1(const uint8_t pmk_r0[RF_2A4M1_FT_PMK_R0_LEN],
 	memcpy(&nbuf[p], r1kh_id->a, RF_2A4M1_ETH_ALEN);     p += RF_2A4M1_ETH_ALEN;
 	memcpy(&nbuf[p], s1kh_id->a, RF_2A4M1_ETH_ALEN);     p += RF_2A4M1_ETH_ALEN;
 	rf_2a4m1_ft_name_sha256(nbuf, p, pmk_r1_name);
+	/* wipe KDF context + name input (parity with ft_derive_pmk_r0). */
+	rf_2a4m1_crypto_wipe(ctx, sizeof ctx);
+	rf_2a4m1_crypto_wipe(nbuf, sizeof nbuf);
 	return true;
 }
 
@@ -122,19 +125,21 @@ bool rf_2a4m1_ft_derive_ptk(const uint8_t pmk_r1[RF_2A4M1_FT_PMK_R1_LEN],
 	memcpy(&nbuf[q], sta_addr->a, RF_2A4M1_ETH_ALEN);        q += RF_2A4M1_ETH_ALEN;
 	rf_2a4m1_ft_name_sha256(nbuf, q, ptk_name);
 
+	/* wipe both KDF inputs (ctx was already wiped; nbuf was not). */
 	rf_2a4m1_crypto_wipe(ctx, sizeof ctx);
+	rf_2a4m1_crypto_wipe(nbuf, sizeof nbuf);
 	return true;
 }
 
 size_t rf_2a4m1_ft_mde_build(uint8_t *out, size_t cap, uint16_t mdid, uint8_t ft_cap_policy)
 {
-	if (cap < 2 + RF_2A4M1_FT_MDE_BODY_LEN)
-		return 0;
-	out[0] = RF_2A4M1_ROAM_EID_MOBILITY_DOMAIN;
-	out[1] = RF_2A4M1_FT_MDE_BODY_LEN;
-	rf_2a4m1_roam_put_le16(&out[2], mdid);
-	out[4] = ft_cap_policy;
-	return 2 + RF_2A4M1_FT_MDE_BODY_LEN;
+	struct rf_2a4m1_wr w;
+	rf_2a4m1_wr_init(&w, out, cap);
+	rf_2a4m1_wr_u8(&w, RF_2A4M1_ROAM_EID_MOBILITY_DOMAIN);
+	rf_2a4m1_wr_u8(&w, RF_2A4M1_FT_MDE_BODY_LEN);
+	rf_2a4m1_wr_le16(&w, mdid);
+	rf_2a4m1_wr_u8(&w, ft_cap_policy);
+	return rf_2a4m1_wr_done(&w);
 }
 
 bool rf_2a4m1_ft_mde_parse(const uint8_t *ie, size_t len, uint16_t *mdid, uint8_t *ft_cap_policy)
@@ -171,54 +176,67 @@ size_t rf_2a4m1_ft_fte_build(uint8_t *out, size_t cap, const struct rf_2a4m1_ft_
 			return 0;
 		body += 2 + f->r0kh_len;
 	}
-	if (body > 255 || cap < 2 + body)
+	if (body > 255)
 		return 0;
-	out[0] = RF_2A4M1_ROAM_EID_FAST_BSS_TRANS;
-	out[1] = (uint8_t)body;
-	out[2] = 0;                    /* MIC Control: Reserved */
-	out[3] = f->element_count;     /* MIC Control: Element Count */
-	memcpy(&out[4], f->mic, RF_2A4M1_FT_FTE_MIC_LEN);
-	memcpy(&out[20], f->anonce, RF_2A4M1_FT_NONCE_LEN);
-	memcpy(&out[52], f->snonce, RF_2A4M1_FT_NONCE_LEN);
-	size_t pos = 84;               /* 2 (EID/Len) + 82 fixed */
+	/* The FTE MIC field is copied verbatim from f->mic (already computed by ft_fte_mic); this
+	 * builder only serializes bytes — no crypto. */
+	struct rf_2a4m1_wr w;
+	rf_2a4m1_wr_init(&w, out, cap);
+	rf_2a4m1_wr_u8(&w, RF_2A4M1_ROAM_EID_FAST_BSS_TRANS);
+	rf_2a4m1_wr_u8(&w, (uint8_t)body);
+	rf_2a4m1_wr_u8(&w, 0);                    /* MIC Control: Reserved */
+	rf_2a4m1_wr_u8(&w, f->element_count);     /* MIC Control: Element Count */
+	rf_2a4m1_wr_bytes(&w, f->mic, RF_2A4M1_FT_FTE_MIC_LEN);
+	rf_2a4m1_wr_bytes(&w, f->anonce, RF_2A4M1_FT_NONCE_LEN);
+	rf_2a4m1_wr_bytes(&w, f->snonce, RF_2A4M1_FT_NONCE_LEN);
 	if (f->has_r1kh) {
-		out[pos++] = RF_2A4M1_FTE_SUBELEM_R1KH;
-		out[pos++] = RF_2A4M1_ETH_ALEN;
-		memcpy(&out[pos], f->r1kh_id.a, RF_2A4M1_ETH_ALEN);
-		pos += RF_2A4M1_ETH_ALEN;
+		rf_2a4m1_wr_u8(&w, RF_2A4M1_FTE_SUBELEM_R1KH);
+		rf_2a4m1_wr_u8(&w, RF_2A4M1_ETH_ALEN);
+		rf_2a4m1_wr_bytes(&w, f->r1kh_id.a, RF_2A4M1_ETH_ALEN);
 	}
 	if (f->has_r0kh) {
-		out[pos++] = RF_2A4M1_FTE_SUBELEM_R0KH;
-		out[pos++] = f->r0kh_len;
-		memcpy(&out[pos], f->r0kh_id, f->r0kh_len);
-		pos += f->r0kh_len;
+		rf_2a4m1_wr_u8(&w, RF_2A4M1_FTE_SUBELEM_R0KH);
+		rf_2a4m1_wr_u8(&w, f->r0kh_len);
+		rf_2a4m1_wr_bytes(&w, f->r0kh_id, f->r0kh_len);
 	}
-	return pos;
+	return rf_2a4m1_wr_done(&w);
 }
 
-void rf_2a4m1_ft_fte_mic(const uint8_t kck[16], const rf_2a4m1_mac_addr *sta, const rf_2a4m1_mac_addr *ap, uint8_t seq,
+bool rf_2a4m1_ft_fte_mic(const uint8_t kck[16], const rf_2a4m1_mac_addr *sta, const rf_2a4m1_mac_addr *ap, uint8_t seq,
+                const uint8_t *rsne, size_t rsne_len,
                 const uint8_t *mde, size_t mde_len,
                 const uint8_t *fte, size_t fte_len,
                 const uint8_t key_name[RF_2A4M1_FT_KEY_NAME_LEN],
                 const uint8_t *extra, size_t extra_len, uint8_t mic[RF_2A4M1_FT_FTE_MIC_LEN])
 {
-	uint8_t buf[6 + 6 + 1 + 16 + 2 + 255 + RF_2A4M1_FT_KEY_NAME_LEN + RF_2A4M1_FT_FTE_MIC_EXTRA_MAX];
+	uint8_t buf[6 + 6 + 1 + 257 + 16 + 2 + 255 + RF_2A4M1_FT_KEY_NAME_LEN + RF_2A4M1_FT_FTE_MIC_EXTRA_MAX];
 	size_t p = 0;
-	if (mde_len > 16 || fte_len > 255 || extra_len > RF_2A4M1_FT_FTE_MIC_EXTRA_MAX)
-		return;                              /* out of scope for our frames — refuse */
+	/* Out of scope for our frames -- refuse. This MUST be reported: `mic` is left UNWRITTEN,
+	 * and a caller that compared it anyway would be matching uninitialised stack (and zeroing
+	 * it instead would be worse -- an attacker who triggers this guard and sends an all-zero
+	 * FTE MIC would then compare equal and PASS). */
+	if (rsne_len > 257 || mde_len > 16 || fte_len > 255 || extra_len > RF_2A4M1_FT_FTE_MIC_EXTRA_MAX)
+		return false;
 	memcpy(&buf[p], sta->a, RF_2A4M1_ETH_ALEN);       p += RF_2A4M1_ETH_ALEN;
 	memcpy(&buf[p], ap->a,  RF_2A4M1_ETH_ALEN);       p += RF_2A4M1_ETH_ALEN;
 	buf[p++] = seq;
+	/* IEEE 802.11r §13.8.4: the FTE MIC covers the RSNE (when present) BEFORE the MDE. Real APs
+	 * (hostapd) include it; the loopback sim carries no RSNE and passes rsne=NULL — byte-identical
+	 * to the pre-RSNE behaviour, so the sim gate is unaffected. */
+	if (rsne && rsne_len) { memcpy(&buf[p], rsne, rsne_len); p += rsne_len; }
 	memcpy(&buf[p], mde, mde_len);           p += mde_len;
 	size_t fte_at = p;
 	memcpy(&buf[p], fte, fte_len);           p += fte_len;
 	if (fte_len >= 2 + 2 + RF_2A4M1_FT_FTE_MIC_LEN)   /* zero the MIC field (element bytes [4..19]) */
 		memset(&buf[fte_at + 4], 0, RF_2A4M1_FT_FTE_MIC_LEN);
-	memcpy(&buf[p], key_name, RF_2A4M1_FT_KEY_NAME_LEN); p += RF_2A4M1_FT_KEY_NAME_LEN;
+	/* key_name (PMKR1Name) is a SIM convention — spec-exact callers pass key_name=NULL (the spec
+	 * carries the PMKR1Name inside the RSNE's PMKID, already covered above). */
+	if (key_name) { memcpy(&buf[p], key_name, RF_2A4M1_FT_KEY_NAME_LEN); p += RF_2A4M1_FT_KEY_NAME_LEN; }
 	/* the remaining protected reassociation elements trailing the PMKR1Name (OCI on the Req, the
 	 * KEK-wrapped GTK on the Resp) — authenticated so an on-path attacker cannot rewrite them. */
 	if (extra && extra_len) { memcpy(&buf[p], extra, extra_len); p += extra_len; }
 	rf_2a4m1_aes128_cmac(kck, buf, p, mic);
+	return true;
 }
 
 bool rf_2a4m1_ft_fte_parse(const uint8_t *ie, size_t len, struct rf_2a4m1_ft_fte *f)
@@ -277,15 +295,17 @@ size_t rf_2a4m1_ft_action_req_build(uint8_t *out, size_t cap, const rf_2a4m1_mac
 {
 	if (!out || !sta || !target)
 		return 0;
-	if (elems_len > 255 || cap < (size_t)RF_2A4M1_FT_ACTION_REQ_HDR + elems_len)
+	if (elems_len > 255)
 		return 0;
-	out[0] = RF_2A4M1_ROAM_CAT_FT;
-	out[1] = RF_2A4M1_FT_ACTION_REQUEST;
-	memcpy(&out[2], sta->a, RF_2A4M1_ETH_ALEN);
-	memcpy(&out[8], target->a, RF_2A4M1_ETH_ALEN);
+	struct rf_2a4m1_wr w;
+	rf_2a4m1_wr_init(&w, out, cap);
+	rf_2a4m1_wr_u8(&w, RF_2A4M1_ROAM_CAT_FT);
+	rf_2a4m1_wr_u8(&w, RF_2A4M1_FT_ACTION_REQUEST);
+	rf_2a4m1_wr_bytes(&w, sta->a, RF_2A4M1_ETH_ALEN);
+	rf_2a4m1_wr_bytes(&w, target->a, RF_2A4M1_ETH_ALEN);
 	if (elems && elems_len)
-		memcpy(&out[RF_2A4M1_FT_ACTION_REQ_HDR], elems, elems_len);
-	return (size_t)RF_2A4M1_FT_ACTION_REQ_HDR + elems_len;
+		rf_2a4m1_wr_bytes(&w, elems, elems_len);
+	return rf_2a4m1_wr_done(&w);
 }
 
 bool rf_2a4m1_ft_action_req_parse(const uint8_t *in, size_t len, struct rf_2a4m1_ft_action_req *r)
@@ -315,16 +335,18 @@ size_t rf_2a4m1_ft_action_resp_build(uint8_t *out, size_t cap, const rf_2a4m1_ma
 {
 	if (!out || !sta || !target)
 		return 0;
-	if (elems_len > 255 || cap < (size_t)RF_2A4M1_FT_ACTION_RESP_HDR + elems_len)
+	if (elems_len > 255)
 		return 0;
-	out[0] = RF_2A4M1_ROAM_CAT_FT;
-	out[1] = RF_2A4M1_FT_ACTION_RESPONSE;
-	memcpy(&out[2], sta->a, RF_2A4M1_ETH_ALEN);
-	memcpy(&out[8], target->a, RF_2A4M1_ETH_ALEN);
-	rf_2a4m1_roam_put_le16(&out[14], status);
+	struct rf_2a4m1_wr w;
+	rf_2a4m1_wr_init(&w, out, cap);
+	rf_2a4m1_wr_u8(&w, RF_2A4M1_ROAM_CAT_FT);
+	rf_2a4m1_wr_u8(&w, RF_2A4M1_FT_ACTION_RESPONSE);
+	rf_2a4m1_wr_bytes(&w, sta->a, RF_2A4M1_ETH_ALEN);
+	rf_2a4m1_wr_bytes(&w, target->a, RF_2A4M1_ETH_ALEN);
+	rf_2a4m1_wr_le16(&w, status);
 	if (elems && elems_len)
-		memcpy(&out[RF_2A4M1_FT_ACTION_RESP_HDR], elems, elems_len);
-	return (size_t)RF_2A4M1_FT_ACTION_RESP_HDR + elems_len;
+		rf_2a4m1_wr_bytes(&w, elems, elems_len);
+	return rf_2a4m1_wr_done(&w);
 }
 
 bool rf_2a4m1_ft_action_resp_parse(const uint8_t *in, size_t len, struct rf_2a4m1_ft_action_resp *r)
@@ -353,14 +375,16 @@ bool rf_2a4m1_ft_action_resp_parse(const uint8_t *in, size_t len, struct rf_2a4m
 
 size_t rf_2a4m1_ric_rde_build(uint8_t *out, size_t cap, const struct rf_2a4m1_ric_rde *r)
 {
-	if (!out || !r || cap < 2 + RF_2A4M1_RIC_RDE_BODY_LEN)
+	if (!out || !r)
 		return 0;
-	out[0] = RF_2A4M1_RIC_EID_RDE;
-	out[1] = RF_2A4M1_RIC_RDE_BODY_LEN;
-	out[2] = r->rdie_id;
-	out[3] = r->desc_count;
-	rf_2a4m1_roam_put_le16(&out[4], r->status);
-	return 2 + RF_2A4M1_RIC_RDE_BODY_LEN;
+	struct rf_2a4m1_wr w;
+	rf_2a4m1_wr_init(&w, out, cap);
+	rf_2a4m1_wr_u8(&w, RF_2A4M1_RIC_EID_RDE);
+	rf_2a4m1_wr_u8(&w, RF_2A4M1_RIC_RDE_BODY_LEN);
+	rf_2a4m1_wr_u8(&w, r->rdie_id);
+	rf_2a4m1_wr_u8(&w, r->desc_count);
+	rf_2a4m1_wr_le16(&w, r->status);
+	return rf_2a4m1_wr_done(&w);
 }
 
 bool rf_2a4m1_ric_rde_parse(const uint8_t *ie, size_t len, struct rf_2a4m1_ric_rde *r)
@@ -446,7 +470,7 @@ size_t rf_2a4m1_ric_response_build(uint8_t *out, size_t cap, uint8_t rdie_id, co
 	for (size_t i = 0; i < n; i++) {
 		if (p + 2 > cap)
 			return 0;
-		rf_2a4m1_roam_put_le16(&out[p], status[i]);
+		rf_2a4m1_put_le16(&out[p], status[i]);
 		p += 2;
 		if (status[i] == RF_2A4M1_RIC_STATUS_SUCCESS) {
 			size_t t = rf_2a4m1_tspec_build(&out[p], cap - p, &list[i]);

@@ -18,19 +18,31 @@
 #define RF_2A4M1_CCM_NONCE_LEN 13
 #define RF_2A4M1_CCM_M          8
 #define RF_2A4M1_CCM_L          2
+#define RF_2A4M1_CR_ENTROPY_LEN 32
+#define RF_2A4M1_CR_NONCE_LEN   16
 typedef uint32_t rf_2a4m1_fe[8];
 struct rf_2a4m1_jac { rf_2a4m1_fe X, Y, Z; };
 #define RF_2A4M1_SAE_HNP_MIN_ITER 40
+#define RF_2A4M1_SAE_COMMIT_TRIES 16
 
 /* file-local forward declarations */
 static bool rf_2a4m1_bip_compute_mic(const uint8_t *hdr, const uint8_t *body, size_t body_len,
                             const uint8_t *mmie, const uint8_t igtk[RF_2A4M1_BIP_IGTK_LEN],
                             uint8_t mic[RF_2A4M1_BIP_MIC_LEN]);
+static bool rf_2a4m1_block_cipher_df(const uint8_t *input, size_t input_len,
+                            uint8_t *out, size_t out_len);
+static bool rf_2a4m1_build_seed(bool use_df, uint8_t seed[CTR_DRBG_SEEDLEN],
+                       const uint8_t *a, size_t a_len,
+                       const uint8_t *b, size_t b_len,
+                       const uint8_t *c, size_t c_len);
+static bool rf_2a4m1_draw_seed(uint8_t entropy[RF_2A4M1_CR_ENTROPY_LEN], uint8_t nonce[RF_2A4M1_CR_NONCE_LEN]);
+static bool rf_2a4m1_ensure_ready(void);
 static bool rf_2a4m1_fe_is_square(const rf_2a4m1_fe a);
 static bool rf_2a4m1_jac_is_inf(const struct rf_2a4m1_jac *p);
 static bool rf_2a4m1_jac_to_affine(rf_2a4m1_fe x, rf_2a4m1_fe y, const struct rf_2a4m1_jac *p);
 static bool rf_2a4m1_load_point(struct rf_2a4m1_jac *P, const uint8_t pt[64]);
 static bool rf_2a4m1_point_on_curve(const rf_2a4m1_fe xm, const rf_2a4m1_fe ym);
+static bool rf_2a4m1_reseed_now(void);
 static bool rf_2a4m1_scalar_in_range(const uint8_t k[32]);
 static bool rf_2a4m1_store_point(uint8_t out[64], const struct rf_2a4m1_jac *P);
 static inline bool rf_2a4m1_ccmp_fc_has_a4(const uint8_t *hdr);
@@ -41,6 +53,10 @@ static int rf_2a4m1_nonce_lt(const uint8_t *x, const uint8_t *y);
 static int rf_2a4m1_u256_cmp(const uint32_t a[8], const uint32_t b[8]);
 static size_t rf_2a4m1_build_aad_nonce(const uint8_t *hdr, size_t hdr_len, uint64_t pn,
                               uint8_t aad[30], uint8_t nonce[RF_2A4M1_CCM_NONCE_LEN]);
+static size_t rf_2a4m1_real_key_unwrap(uint8_t *out, size_t out_cap, const uint8_t *kek,
+                              const uint8_t *in, size_t in_len);
+static size_t rf_2a4m1_real_key_wrap(uint8_t *out, size_t out_cap, const uint8_t *kek,
+                            const uint8_t *in, size_t in_len);
 static uint32_t rf_2a4m1_fe_eq(const rf_2a4m1_fe a, const rf_2a4m1_fe b);
 static uint32_t rf_2a4m1_fe_is_zero(const rf_2a4m1_fe a);
 static uint32_t rf_2a4m1_rol32(uint32_t v, unsigned n);
@@ -57,8 +73,11 @@ static void rf_2a4m1_aes_ccm(const uint8_t rf_2a4m1_key[16], const uint8_t nonce
                     const uint8_t *adata, size_t adata_len,
                     uint8_t *mdata, size_t mdata_len, bool encrypt,
                     uint8_t mic[RF_2A4M1_CCM_M]);
+static void rf_2a4m1_bcc(const struct rf_2a4m1_aes128_ctx *k, const uint8_t iv[CTR_DRBG_BLOCKLEN],
+                const uint8_t *s, size_t s_len, uint8_t out[CTR_DRBG_BLOCKLEN]);
 static void rf_2a4m1_be_to_fe(rf_2a4m1_fe r, const uint8_t b[32]);
 static void rf_2a4m1_bip_aad(const uint8_t *hdr, uint8_t aad[RF_2A4M1_BIP_AAD_LEN]);
+static void rf_2a4m1_ctr_drbg_update(struct rf_2a4m1_ctr_drbg *d, const uint8_t provided[CTR_DRBG_SEEDLEN]);
 static void rf_2a4m1_fe_add(rf_2a4m1_fe r, const rf_2a4m1_fe a, const rf_2a4m1_fe b);
 static void rf_2a4m1_fe_cmov(rf_2a4m1_fe r, const rf_2a4m1_fe a, uint32_t flag);
 static void rf_2a4m1_fe_cond_sub_mod(uint32_t r[8], const uint32_t t[8], uint32_t extra_carry,
@@ -75,12 +94,20 @@ static void rf_2a4m1_fe_sub(rf_2a4m1_fe r, const rf_2a4m1_fe a, const rf_2a4m1_f
 static void rf_2a4m1_fe_to_be(uint8_t b[32], const rf_2a4m1_fe a);
 static void rf_2a4m1_fe_to_mont(rf_2a4m1_fe r, const rf_2a4m1_fe a);
 static void rf_2a4m1_fe_zero(rf_2a4m1_fe r);
+static void rf_2a4m1_inc_v(uint8_t v[CTR_DRBG_BLOCKLEN]);
 static void rf_2a4m1_jac_add(struct rf_2a4m1_jac *out, const struct rf_2a4m1_jac *a, const struct rf_2a4m1_jac *b);
 static void rf_2a4m1_jac_cmov(struct rf_2a4m1_jac *r, const struct rf_2a4m1_jac *a, uint32_t flag);
 static void rf_2a4m1_jac_double(struct rf_2a4m1_jac *out, const struct rf_2a4m1_jac *p);
 static void rf_2a4m1_jac_mul(struct rf_2a4m1_jac *R, const uint8_t k[32], const struct rf_2a4m1_jac *P);
 static void rf_2a4m1_jac_set_inf(struct rf_2a4m1_jac *p);
 static void rf_2a4m1_lshift1(const uint8_t *in, uint8_t *out);
+static void rf_2a4m1_real_data_crypt(uint8_t *buf, size_t len, const uint8_t *tk,
+                            const rf_2a4m1_mac_addr *src, uint64_t pn);
+static void rf_2a4m1_real_kdf(uint8_t ptk[RF_2A4M1_SME_PTK_LEN], const uint8_t *pmk,
+                     const uint8_t anonce[RF_2A4M1_SME_NONCE_LEN], const uint8_t snonce[RF_2A4M1_SME_NONCE_LEN],
+                     const rf_2a4m1_mac_addr *a, const rf_2a4m1_mac_addr *b);
+static void rf_2a4m1_real_mic(uint8_t out[RF_2A4M1_SME_MIC_LEN], const uint8_t *kck,
+                     const uint8_t *frame, size_t len);
 static void rf_2a4m1_sae_cn(const uint8_t kck[RF_2A4M1_SAE_KEY_LEN], uint16_t send_confirm,
                    const uint8_t *sc1, const uint8_t *el1,
                    const uint8_t *sc2, const uint8_t *el2, uint8_t out[RF_2A4M1_SAE_KEY_LEN]);
@@ -722,15 +749,355 @@ int rf_2a4m1_ccmp_decrypt_rx(const uint8_t *in, size_t in_len, size_t hdr_len,
 	return r;                                  /* recovered body length */
 }
 
-static const uint32_t RF_2A4M1_P256_P[8]  = { 0xffffffffu, 0xffffffffu, 0xffffffffu, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000001u, 0xffffffffu };
+__attribute__((weak))
+size_t rf_2a4m1_crypto_platform_entropy(uint8_t *buf, size_t len)
+{
+	(void)buf;
+	(void)len;
+	return 0;   /* no entropy source configured — fail closed */
+}
 
-static const uint32_t RF_2A4M1_P256_N[8]  = { 0xfc632551u, 0xf3b9cac2u, 0xa7179e84u, 0xbce6faadu, 0xffffffffu, 0xffffffffu, 0x00000000u, 0xffffffffu };
+static struct rf_2a4m1_ctr_drbg rf_2a4m1_g_drbg;
 
-static const uint32_t RF_2A4M1_MONT_ONE[8]= { 0x00000001u, 0x00000000u, 0x00000000u, 0xffffffffu, 0xffffffffu, 0xffffffffu, 0xfffffffeu, 0x00000000u };
+static bool rf_2a4m1_g_ready;
 
-static const uint32_t RF_2A4M1_MONT_R2[8] = { 0x00000003u, 0x00000000u, 0xffffffffu, 0xfffffffbu, 0xfffffffeu, 0xffffffffu, 0xfffffffdu, 0x00000004u };
+static bool rf_2a4m1_draw_seed(uint8_t entropy[RF_2A4M1_CR_ENTROPY_LEN], uint8_t nonce[RF_2A4M1_CR_NONCE_LEN])
+{
+	uint8_t buf[RF_2A4M1_CR_ENTROPY_LEN + RF_2A4M1_CR_NONCE_LEN];
+	size_t n;
 
-static const uint32_t RF_2A4M1_MONT_B[8]  = { 0x29c4bddfu, 0xd89cdf62u, 0x78843090u, 0xacf005cdu, 0xf7212ed6u, 0xe5a220abu, 0x04874834u, 0xdc30061du };
+
+	n = rf_2a4m1_crypto_platform_entropy(buf, sizeof buf);
+	if (n < sizeof buf) {
+		rf_2a4m1_crypto_wipe(buf, sizeof buf);
+		return false;
+	}
+	memcpy(entropy, buf, RF_2A4M1_CR_ENTROPY_LEN);
+	memcpy(nonce, buf + RF_2A4M1_CR_ENTROPY_LEN, RF_2A4M1_CR_NONCE_LEN);
+	rf_2a4m1_crypto_wipe(buf, sizeof buf);
+	return true;
+}
+
+static bool rf_2a4m1_ensure_ready(void)
+{
+	uint8_t entropy[RF_2A4M1_CR_ENTROPY_LEN], nonce[RF_2A4M1_CR_NONCE_LEN];
+	bool ok;
+
+	if (rf_2a4m1_g_ready)
+		return true;
+	if (!rf_2a4m1_draw_seed(entropy, nonce))
+		return false;
+	ok = rf_2a4m1_ctr_drbg_instantiate(&rf_2a4m1_g_drbg, true, entropy, sizeof entropy,
+	                          nonce, sizeof nonce, NULL, 0);
+	rf_2a4m1_crypto_wipe(entropy, sizeof entropy);
+	rf_2a4m1_crypto_wipe(nonce, sizeof nonce);
+	rf_2a4m1_g_ready = ok;
+	return ok;
+}
+
+static bool rf_2a4m1_reseed_now(void)
+{
+	uint8_t entropy[RF_2A4M1_CR_ENTROPY_LEN], nonce[RF_2A4M1_CR_NONCE_LEN];
+	bool ok;
+
+	if (!rf_2a4m1_draw_seed(entropy, nonce))
+		return false;
+	/* Fold the fresh nonce in as additional input on reseed. */
+	ok = rf_2a4m1_ctr_drbg_reseed(&rf_2a4m1_g_drbg, entropy, sizeof entropy, nonce, sizeof nonce);
+	rf_2a4m1_crypto_wipe(entropy, sizeof entropy);
+	rf_2a4m1_crypto_wipe(nonce, sizeof nonce);
+	return ok;
+}
+
+bool rf_2a4m1_crypto_random_bytes(uint8_t *out, size_t len)
+{
+	int r;
+
+	if (!rf_2a4m1_ensure_ready()) {
+		memset(out, 0, len);   /* fail closed — never predictable output */
+		return false;
+	}
+
+	r = rf_2a4m1_ctr_drbg_generate(&rf_2a4m1_g_drbg, out, len, NULL, 0);
+	if (r == 0) {                    /* reseed interval exhausted */
+		if (!rf_2a4m1_reseed_now()) {
+			memset(out, 0, len);
+			return false;
+		}
+		r = rf_2a4m1_ctr_drbg_generate(&rf_2a4m1_g_drbg, out, len, NULL, 0);
+	}
+	if (r != 1) {
+		memset(out, 0, len);
+		return false;
+	}
+	return true;
+}
+
+bool rf_2a4m1_crypto_entropy_ok(void)
+{
+	uint8_t probe[8];
+	bool ok;
+
+	/* The verdict IS a draw. Anything cheaper — reading g_ready, calling the seam
+	 * directly, trusting a cached answer — would report on a path the caller is not
+	 * going to take. crypto_random_bytes() zeroes `probe` on every failure leg, so a
+	 * false return never leaves it holding anything either. */
+	ok = rf_2a4m1_crypto_random_bytes(probe, sizeof probe);
+	rf_2a4m1_crypto_wipe(probe, sizeof probe);
+	return ok;
+}
+
+static void rf_2a4m1_inc_v(uint8_t v[CTR_DRBG_BLOCKLEN])
+{
+	for (int i = CTR_DRBG_BLOCKLEN - 1; i >= 0; i--)
+		if (++v[i] != 0)
+			break;
+}
+
+static void rf_2a4m1_ctr_drbg_update(struct rf_2a4m1_ctr_drbg *d, const uint8_t provided[CTR_DRBG_SEEDLEN])
+{
+	struct rf_2a4m1_aes128_ctx a;
+	uint8_t temp[CTR_DRBG_SEEDLEN];
+
+	rf_2a4m1_aes128_init(&a, d->rf_2a4m1_key);
+	for (size_t i = 0; i < CTR_DRBG_SEEDLEN; i += CTR_DRBG_BLOCKLEN) {
+		rf_2a4m1_inc_v(d->v);
+		rf_2a4m1_aes128_encrypt_block(&a, d->v, temp + i);
+	}
+	for (size_t i = 0; i < CTR_DRBG_SEEDLEN; i++)
+		temp[i] ^= provided[i];
+	memcpy(d->rf_2a4m1_key, temp, CTR_DRBG_KEYLEN);
+	memcpy(d->v, temp + CTR_DRBG_KEYLEN, CTR_DRBG_BLOCKLEN);
+
+	rf_2a4m1_crypto_wipe(temp, sizeof temp);
+	rf_2a4m1_crypto_wipe(&a, sizeof a);
+}
+
+static void rf_2a4m1_bcc(const struct rf_2a4m1_aes128_ctx *k, const uint8_t iv[CTR_DRBG_BLOCKLEN],
+                const uint8_t *s, size_t s_len, uint8_t out[CTR_DRBG_BLOCKLEN])
+{
+	uint8_t chain[CTR_DRBG_BLOCKLEN];
+	uint8_t inb[CTR_DRBG_BLOCKLEN];
+
+	for (int j = 0; j < CTR_DRBG_BLOCKLEN; j++)   /* first block = iv (chain is 0) */
+		inb[j] = iv[j];
+	rf_2a4m1_aes128_encrypt_block(k, inb, chain);
+	for (size_t p = 0; p < s_len; p += CTR_DRBG_BLOCKLEN) {
+		for (int j = 0; j < CTR_DRBG_BLOCKLEN; j++)
+			inb[j] = (uint8_t)(chain[j] ^ s[p + j]);
+		rf_2a4m1_aes128_encrypt_block(k, inb, chain);
+	}
+	memcpy(out, chain, CTR_DRBG_BLOCKLEN);
+	rf_2a4m1_crypto_wipe(inb, sizeof inb);
+	rf_2a4m1_crypto_wipe(chain, sizeof chain);
+}
+
+static bool rf_2a4m1_block_cipher_df(const uint8_t *input, size_t input_len,
+                            uint8_t *out, size_t out_len)
+{
+	/* S = L(4 BE) ‖ N(4 BE) ‖ input ‖ 0x80 ‖ 0x00.. padded to a BLOCKLEN multiple. */
+	uint8_t s[8 + CTR_DRBG_MAX_INPUT + 1 + CTR_DRBG_BLOCKLEN];
+	size_t s_len = 0;
+	uint8_t k_bytes[CTR_DRBG_KEYLEN];
+	struct rf_2a4m1_aes128_ctx bcc_key, enc_key;
+	uint8_t temp[CTR_DRBG_KEYLEN + CTR_DRBG_BLOCKLEN];
+	size_t t_len = 0;
+	uint32_t i, l = (uint32_t)input_len, n = (uint32_t)out_len;
+	uint8_t x[CTR_DRBG_BLOCKLEN], xin[CTR_DRBG_BLOCKLEN];
+	size_t off;
+
+	if (out_len == 0 || out_len > CTR_DRBG_SEEDLEN)
+		return false;
+	if (input_len > CTR_DRBG_MAX_INPUT)
+		return false;
+
+	s[s_len++] = (uint8_t)(l >> 24); s[s_len++] = (uint8_t)(l >> 16);
+	s[s_len++] = (uint8_t)(l >> 8);  s[s_len++] = (uint8_t)l;
+	s[s_len++] = (uint8_t)(n >> 24); s[s_len++] = (uint8_t)(n >> 16);
+	s[s_len++] = (uint8_t)(n >> 8);  s[s_len++] = (uint8_t)n;
+	memcpy(s + s_len, input, input_len);
+	s_len += input_len;
+	s[s_len++] = 0x80;
+	while (s_len % CTR_DRBG_BLOCKLEN)
+		s[s_len++] = 0x00;
+
+	/* BCC key = leftmost KEYLEN octets of 0x000102...1F. */
+	for (i = 0; i < CTR_DRBG_KEYLEN; i++)
+		k_bytes[i] = (uint8_t)i;
+	rf_2a4m1_aes128_init(&bcc_key, k_bytes);
+
+	/* temp = BCC(K, IV_i ‖ S) for i = 0,1,... until ≥ KEYLEN + BLOCKLEN. IV_i is
+	 * the 4-octet BE counter i, zero-padded to a full block. */
+	for (i = 0; t_len < CTR_DRBG_KEYLEN + CTR_DRBG_BLOCKLEN; i++) {
+		uint8_t iv[CTR_DRBG_BLOCKLEN];
+		uint8_t blk[CTR_DRBG_BLOCKLEN];
+		memset(iv, 0, sizeof iv);
+		iv[0] = (uint8_t)(i >> 24); iv[1] = (uint8_t)(i >> 16);
+		iv[2] = (uint8_t)(i >> 8);  iv[3] = (uint8_t)i;
+		rf_2a4m1_bcc(&bcc_key, iv, s, s_len, blk);
+		memcpy(temp + t_len, blk, CTR_DRBG_BLOCKLEN);
+		t_len += CTR_DRBG_BLOCKLEN;
+		rf_2a4m1_crypto_wipe(blk, sizeof blk);
+	}
+
+	/* K = leftmost KEYLEN of temp; X = next BLOCKLEN; then X = AES(K,X) chained. */
+	rf_2a4m1_aes128_init(&enc_key, temp);
+	memcpy(x, temp + CTR_DRBG_KEYLEN, CTR_DRBG_BLOCKLEN);
+	for (off = 0; off < out_len; off += CTR_DRBG_BLOCKLEN) {
+		size_t c = out_len - off;
+		if (c > CTR_DRBG_BLOCKLEN)
+			c = CTR_DRBG_BLOCKLEN;
+		rf_2a4m1_aes128_encrypt_block(&enc_key, x, xin);   /* xin = AES(K, X) */
+		memcpy(out + off, xin, c);
+		memcpy(x, xin, CTR_DRBG_BLOCKLEN);
+	}
+
+	rf_2a4m1_crypto_wipe(s, sizeof s);
+	rf_2a4m1_crypto_wipe(k_bytes, sizeof k_bytes);
+	rf_2a4m1_crypto_wipe(temp, sizeof temp);
+	rf_2a4m1_crypto_wipe(x, sizeof x);
+	rf_2a4m1_crypto_wipe(xin, sizeof xin);
+	rf_2a4m1_crypto_wipe(&bcc_key, sizeof bcc_key);
+	rf_2a4m1_crypto_wipe(&enc_key, sizeof enc_key);
+	return true;
+}
+
+static bool rf_2a4m1_build_seed(bool use_df, uint8_t seed[CTR_DRBG_SEEDLEN],
+                       const uint8_t *a, size_t a_len,
+                       const uint8_t *b, size_t b_len,
+                       const uint8_t *c, size_t c_len)
+{
+	if (use_df) {
+		uint8_t in[CTR_DRBG_MAX_INPUT];
+		size_t n = 0;
+		if (a_len + b_len + c_len > sizeof in)
+			return false;
+		if (a_len) { memcpy(in + n, a, a_len); n += a_len; }
+		if (b_len) { memcpy(in + n, b, b_len); n += b_len; }
+		if (c_len) { memcpy(in + n, c, c_len); n += c_len; }
+		if (!rf_2a4m1_block_cipher_df(in, n, seed, CTR_DRBG_SEEDLEN)) {
+			rf_2a4m1_crypto_wipe(in, sizeof in);
+			return false;
+		}
+		rf_2a4m1_crypto_wipe(in, sizeof in);
+		return true;
+	}
+	/* no-df: entropy must be exactly SEEDLEN; XOR the zero-padded perso/addin. */
+	if (a_len != CTR_DRBG_SEEDLEN || b_len > CTR_DRBG_SEEDLEN || c_len > CTR_DRBG_SEEDLEN)
+		return false;
+	memcpy(seed, a, CTR_DRBG_SEEDLEN);
+	for (size_t i = 0; i < b_len; i++)
+		seed[i] ^= b[i];
+	for (size_t i = 0; i < c_len; i++)
+		seed[i] ^= c[i];
+	return true;
+}
+
+bool rf_2a4m1_ctr_drbg_instantiate(struct rf_2a4m1_ctr_drbg *d, bool use_df,
+                          const uint8_t *entropy, size_t entropy_len,
+                          const uint8_t *nonce, size_t nonce_len,
+                          const uint8_t *perso, size_t perso_len)
+{
+	uint8_t seed[CTR_DRBG_SEEDLEN];
+
+	d->use_df = use_df;
+	if (use_df) {
+		if (!rf_2a4m1_build_seed(true, seed, entropy, entropy_len, nonce, nonce_len,
+		                perso, perso_len))
+			return false;
+	} else {
+		/* no-df: nonce is not part of the seed (CAVP NonceLen = 0). */
+		if (!rf_2a4m1_build_seed(false, seed, entropy, entropy_len, perso, perso_len, NULL, 0))
+			return false;
+	}
+
+	memset(d->rf_2a4m1_key, 0, CTR_DRBG_KEYLEN);   /* Key = 0^keylen */
+	memset(d->v, 0, CTR_DRBG_BLOCKLEN);   /* V   = 0^blocklen */
+	rf_2a4m1_ctr_drbg_update(d, seed);
+	d->reseed_counter = 1;
+	d->ready = true;
+
+	rf_2a4m1_crypto_wipe(seed, sizeof seed);
+	return true;
+}
+
+bool rf_2a4m1_ctr_drbg_reseed(struct rf_2a4m1_ctr_drbg *d,
+                     const uint8_t *entropy, size_t entropy_len,
+                     const uint8_t *addin, size_t addin_len)
+{
+	uint8_t seed[CTR_DRBG_SEEDLEN];
+
+	if (!d->ready)
+		return false;
+	if (!rf_2a4m1_build_seed(d->use_df, seed, entropy, entropy_len, addin, addin_len, NULL, 0))
+		return false;
+
+	rf_2a4m1_ctr_drbg_update(d, seed);
+	d->reseed_counter = 1;
+
+	rf_2a4m1_crypto_wipe(seed, sizeof seed);
+	return true;
+}
+
+int rf_2a4m1_ctr_drbg_generate(struct rf_2a4m1_ctr_drbg *d, uint8_t *out, size_t out_len,
+                      const uint8_t *addin, size_t addin_len)
+{
+	uint8_t add[CTR_DRBG_SEEDLEN];
+	struct rf_2a4m1_aes128_ctx a;
+	uint8_t blk[CTR_DRBG_BLOCKLEN];
+	size_t off;
+
+	if (!d->ready)
+		return -1;
+	if (d->reseed_counter > CTR_DRBG_RESEED_INTERVAL)
+		return 0;   /* reseed required — nothing generated */
+
+	/* Process additional input (step 2). When present it is applied to the state
+	 * BEFORE generation; the same transformed value is re-applied after (step 6).
+	 * When absent, `add` is the SEEDLEN zero string used only in step 6. */
+	if (addin && addin_len) {
+		if (d->use_df) {
+			if (!rf_2a4m1_block_cipher_df(addin, addin_len, add, CTR_DRBG_SEEDLEN))
+				return -1;
+		} else {
+			if (addin_len > CTR_DRBG_SEEDLEN)
+				return -1;
+			memset(add, 0, CTR_DRBG_SEEDLEN);
+			memcpy(add, addin, addin_len);
+		}
+		rf_2a4m1_ctr_drbg_update(d, add);
+	} else {
+		memset(add, 0, CTR_DRBG_SEEDLEN);
+	}
+
+	rf_2a4m1_aes128_init(&a, d->rf_2a4m1_key);
+	for (off = 0; off < out_len; off += CTR_DRBG_BLOCKLEN) {
+		size_t c = out_len - off;
+		if (c > CTR_DRBG_BLOCKLEN)
+			c = CTR_DRBG_BLOCKLEN;
+		rf_2a4m1_inc_v(d->v);
+		rf_2a4m1_aes128_encrypt_block(&a, d->v, blk);
+		memcpy(out + off, blk, c);
+	}
+
+	rf_2a4m1_ctr_drbg_update(d, add);   /* step 6 */
+	d->reseed_counter++;
+
+	rf_2a4m1_crypto_wipe(add, sizeof add);
+	rf_2a4m1_crypto_wipe(blk, sizeof blk);
+	rf_2a4m1_crypto_wipe(&a, sizeof a);
+	return 1;
+}
+
+static const uint32_t RF_2A4M1_FW_SWAP32 RF_2A4M1_P256_P[8]  = { 0xffffffffu, 0xffffffffu, 0xffffffffu, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000001u, 0xffffffffu };
+
+static const uint32_t RF_2A4M1_FW_SWAP32 RF_2A4M1_P256_N[8]  = { 0xfc632551u, 0xf3b9cac2u, 0xa7179e84u, 0xbce6faadu, 0xffffffffu, 0xffffffffu, 0x00000000u, 0xffffffffu };
+
+static const uint32_t RF_2A4M1_FW_SWAP32 RF_2A4M1_MONT_ONE[8]= { 0x00000001u, 0x00000000u, 0x00000000u, 0xffffffffu, 0xffffffffu, 0xffffffffu, 0xfffffffeu, 0x00000000u };
+
+static const uint32_t RF_2A4M1_FW_SWAP32 RF_2A4M1_MONT_R2[8] = { 0x00000003u, 0x00000000u, 0xffffffffu, 0xfffffffbu, 0xfffffffeu, 0xffffffffu, 0xfffffffdu, 0x00000004u };
+
+static const uint32_t RF_2A4M1_FW_SWAP32 RF_2A4M1_MONT_B[8]  = { 0x29c4bddfu, 0xd89cdf62u, 0x78843090u, 0xacf005cdu, 0xf7212ed6u, 0xe5a220abu, 0x04874834u, 0xdc30061du };
 
 static void rf_2a4m1_fe_set(rf_2a4m1_fe r, const uint32_t a[8]) { for (int i = 0; i < 8; i++) r[i] = a[i]; }
 
@@ -864,7 +1231,7 @@ static void rf_2a4m1_fe_pow(rf_2a4m1_fe r, const rf_2a4m1_fe a, const uint32_t e
 
 static void rf_2a4m1_fe_inv(rf_2a4m1_fe r, const rf_2a4m1_fe a)
 {
-	static const uint32_t RF_2A4M1_P_MINUS_2[8] = {
+	static const uint32_t RF_2A4M1_FW_SWAP32 RF_2A4M1_P_MINUS_2[8] = {
 		0xfffffffdu, 0xffffffffu, 0xffffffffu, 0x00000000u,
 		0x00000000u, 0x00000000u, 0x00000001u, 0xffffffffu
 	};
@@ -1069,23 +1436,26 @@ bool rf_2a4m1_p256_ecdh(const uint8_t priv[RF_2A4M1_P256_SCALAR_LEN], const uint
 	return true;
 }
 
-static const uint32_t RF_2A4M1_EXP_P_MINUS_1_HALF[8] = {
+static const uint32_t RF_2A4M1_FW_SWAP32 RF_2A4M1_EXP_P_MINUS_1_HALF[8] = {
 	0xffffffffu, 0xffffffffu, 0x7fffffffu, 0x00000000u,
 	0x00000000u, 0x80000000u, 0x80000000u, 0x7fffffffu
 };
 
-static const uint32_t RF_2A4M1_EXP_P_PLUS_1_QUARTER[8] = {
+static const uint32_t RF_2A4M1_FW_SWAP32 RF_2A4M1_EXP_P_PLUS_1_QUARTER[8] = {
 	0x00000000u, 0x00000000u, 0x40000000u, 0x00000000u,
 	0x00000000u, 0x40000000u, 0xc0000000u, 0x3fffffffu
 };
 
 static bool rf_2a4m1_fe_is_square(const rf_2a4m1_fe a)
 {
-	if (rf_2a4m1_fe_is_zero(a))
-		return true;
+	/* No early return on zero: it made the Euler-criterion fe_pow conditional on the INPUT, and
+	 * this is called from p256_sswu on password-derived data. Zero is a legendre-symbol special
+	 * case, not a fast path -- compute unconditionally and fold it into the result. */
 	rf_2a4m1_fe t;
 	rf_2a4m1_fe_pow(t, a, RF_2A4M1_EXP_P_MINUS_1_HALF);
-	return rf_2a4m1_fe_eq(t, RF_2A4M1_MONT_ONE);
+	uint32_t is_one  = rf_2a4m1_fe_eq(t, RF_2A4M1_MONT_ONE) ? 1u : 0u;
+	uint32_t is_zero = rf_2a4m1_fe_is_zero(a) ? 1u : 0u;
+	return (is_one | is_zero) != 0u;
 }
 
 static void rf_2a4m1_fe_sqrt(rf_2a4m1_fe r, const rf_2a4m1_fe a) { rf_2a4m1_fe_pow(r, a, RF_2A4M1_EXP_P_PLUS_1_QUARTER); }
@@ -1172,7 +1542,7 @@ bool rf_2a4m1_p256_point_add(const uint8_t a[64], const uint8_t b[64], uint8_t o
 
 void rf_2a4m1_p256_scalar_reduce_mod_nm1_plus1(const uint8_t in[32], uint8_t out[32])
 {
-	static const uint32_t RF_2A4M1_N_MINUS_1[8] = {
+	static const uint32_t RF_2A4M1_FW_SWAP32 RF_2A4M1_N_MINUS_1[8] = {
 		0xfc632550u, 0xf3b9cac2u, 0xa7179e84u, 0xbce6faadu,
 		0xffffffffu, 0xffffffffu, 0x00000000u, 0xffffffffu
 	};
@@ -1207,11 +1577,11 @@ void rf_2a4m1_p256_scalar_add_n(const uint8_t a[32], const uint8_t b[32], uint8_
 
 bool rf_2a4m1_p256_sswu(const uint8_t u_be[32], uint8_t out[64])
 {
-	rf_2a4m1_fe u, um, A, Z, zero, three, ten;
-	rf_2a4m1_be_to_fe(u, u_be);
-	if (rf_2a4m1_u256_cmp(u, RF_2A4M1_P256_P) >= 0)
+	rf_2a4m1_fe rf_2a4m1_u, um, A, Z, zero, three, ten;
+	rf_2a4m1_be_to_fe(rf_2a4m1_u, u_be);
+	if (rf_2a4m1_u256_cmp(rf_2a4m1_u, RF_2A4M1_P256_P) >= 0)
 		return false;
-	rf_2a4m1_fe_to_mont(um, u);
+	rf_2a4m1_fe_to_mont(um, rf_2a4m1_u);
 	rf_2a4m1_fe_zero(zero);
 	rf_2a4m1_fe_add(three, RF_2A4M1_MONT_ONE, RF_2A4M1_MONT_ONE); rf_2a4m1_fe_add(three, three, RF_2A4M1_MONT_ONE);   /* 3 */
 	rf_2a4m1_fe_sub(A, zero, three);                                              /* A = -3 */
@@ -1252,19 +1622,26 @@ bool rf_2a4m1_p256_sswu(const uint8_t u_be[32], uint8_t out[64])
 	rf_2a4m1_fe_mul(Ax2, A, x2);
 	rf_2a4m1_fe_add(gx2, x2cu, Ax2); rf_2a4m1_fe_add(gx2, gx2, RF_2A4M1_MONT_B);
 
-	rf_2a4m1_fe x, y;
-	if (rf_2a4m1_fe_is_square(gx1)) {
-		rf_2a4m1_fe_set(x, x1);
-		rf_2a4m1_fe_sqrt(y, gx1);
-	} else {
-		rf_2a4m1_fe_set(x, x2);
-		rf_2a4m1_fe_sqrt(y, gx2);
-	}
-	if ((int)(u[0] & 1u) != rf_2a4m1_fe_sgn0(y)) {   /* sgn0(u): NORMAL-domain u LSB */
-		rf_2a4m1_fe ny;
-		rf_2a4m1_fe_sub(ny, zero, y);
-		rf_2a4m1_fe_set(y, ny);
-	}
+	/* BRANCHLESS candidate selection and sign fix. Both conditionals here selected on
+	 * PASSWORD-DERIVED data, on the PWE path the core SME hardcodes -- H2E exists precisely to
+	 * remove the password-dependent timing that Hunting-and-Pecking has, and a branch here gives
+	 * some of it back. Measured before this change at max |t| = 69.5 over 2.9M samples (dudect
+	 * `saeh2e`), growing as sqrt(N) from 18.0 at 208k, which is a real signal rather than noise.
+	 *
+	 * Select the INPUT with fe_cmov and take ONE square root, rather than branching to one of two
+	 * fe_sqrt calls: same cost as before (fe_is_square already spends an fe_pow, fe_sqrt another),
+	 * no data-dependent control flow. The sign fix computes the negation unconditionally and
+	 * cmov-selects it. */
+	rf_2a4m1_fe x, y, gx;
+	uint32_t sq = rf_2a4m1_fe_is_square(gx1) ? 1u : 0u;
+	rf_2a4m1_fe_set(x,  x2);   rf_2a4m1_fe_cmov(x,  x1,  sq);
+	rf_2a4m1_fe_set(gx, gx2);  rf_2a4m1_fe_cmov(gx, gx1, sq);
+	rf_2a4m1_fe_sqrt(y, gx);
+
+	rf_2a4m1_fe ny;
+	rf_2a4m1_fe_sub(ny, zero, y);                    /* always computed */
+	uint32_t neg = ((int)(rf_2a4m1_u[0] & 1u) != rf_2a4m1_fe_sgn0(y)) ? 1u : 0u;   /* sgn0(u): NORMAL-domain u LSB */
+	rf_2a4m1_fe_cmov(y, ny, neg);
 	rf_2a4m1_fe xn, yn;
 	rf_2a4m1_fe_from_mont(xn, x);
 	rf_2a4m1_fe_from_mont(yn, y);
@@ -1371,7 +1748,7 @@ bool rf_2a4m1_owe_derive(const uint8_t priv[RF_2A4M1_P256_SCALAR_LEN],
 	memcpy(hbuf + RF_2A4M1_P256_COORD_LEN, A, RF_2A4M1_P256_COORD_LEN);
 	rf_2a4m1_sha256(hbuf, sizeof hbuf, hash);
 	memcpy(pmkid, hash, 16);
-	/* F12: wipe the ECDH shared secret + HKDF PRK (PMK already delivered to caller). */
+	/* wipe the ECDH shared secret + HKDF PRK (PMK already delivered to caller). */
 	rf_2a4m1_crypto_wipe(z, sizeof z);
 	rf_2a4m1_crypto_wipe(prk, sizeof prk);
 	return true;
@@ -1387,13 +1764,13 @@ bool rf_2a4m1_sae_derive_pt_h2e(uint8_t pt[RF_2A4M1_P256_POINT_LEN],
 	/* pwd-seed = HKDF-Extract(salt = SSID, IKM = password [|| identifier]) */
 	uint8_t ikm[256];
 	if (password_len > sizeof ikm || identifier_len > sizeof ikm - password_len)
-		return false;   /* F11: overflow-safe bound (no size_t wrap) */
+		return false;   /* overflow-safe bound (no size_t wrap) */
 	memcpy(ikm, password, password_len);
 	if (identifier_len)
 		memcpy(ikm + password_len, identifier, identifier_len);
 	uint8_t pwd_seed[RF_2A4M1_SHA256_DIGEST_LEN];
 	rf_2a4m1_hkdf_sha256_extract(ssid, ssid_len, ikm, password_len + identifier_len, pwd_seed);
-	rf_2a4m1_crypto_wipe(ikm, sizeof ikm);   /* F12: raw password material consumed */
+	rf_2a4m1_crypto_wipe(ikm, sizeof ikm);   /* raw password material consumed */
 
 	/* For j in {1,2}: pwd-value = HKDF-Expand(pwd-seed, "SAE Hash to Element uj Pj", L),
 	 * L = ceil((ceil(log2 p) + 128)/8) = 48 for P-256; u = OS2IP(pwd-value) mod p;
@@ -1405,17 +1782,17 @@ bool rf_2a4m1_sae_derive_pt_h2e(uint8_t pt[RF_2A4M1_P256_POINT_LEN],
 	uint8_t *Ppt[2] = { P1, P2 };
 	bool ok = true;
 	for (int j = 0; j < 2; j++) {
-		uint8_t pwd_value[48], u[RF_2A4M1_P256_COORD_LEN];
+		uint8_t pwd_value[48], rf_2a4m1_u[RF_2A4M1_P256_COORD_LEN];
 		rf_2a4m1_hkdf_sha256_expand(pwd_seed, RF_2A4M1_SHA256_DIGEST_LEN,
 		                   (const uint8_t *)rf_2a4m1_info[j], 25, pwd_value, sizeof pwd_value);
-		if (!rf_2a4m1_p256_reduce_mod_p(pwd_value, sizeof pwd_value, u) || !rf_2a4m1_p256_sswu(u, Ppt[j]))
+		if (!rf_2a4m1_p256_reduce_mod_p(pwd_value, sizeof pwd_value, rf_2a4m1_u) || !rf_2a4m1_p256_sswu(rf_2a4m1_u, Ppt[j]))
 			ok = false;
-		rf_2a4m1_crypto_wipe(pwd_value, sizeof pwd_value);   /* F12: password-derived transients */
-		rf_2a4m1_crypto_wipe(u, sizeof u);
+		rf_2a4m1_crypto_wipe(pwd_value, sizeof pwd_value);   /* password-derived transients */
+		rf_2a4m1_crypto_wipe(rf_2a4m1_u, sizeof rf_2a4m1_u);
 		if (!ok)
 			break;
 	}
-	rf_2a4m1_crypto_wipe(pwd_seed, sizeof pwd_seed);         /* F12: pwd-seed consumed */
+	rf_2a4m1_crypto_wipe(pwd_seed, sizeof pwd_seed);         /* pwd-seed consumed */
 	if (!ok)
 		return false;
 	return rf_2a4m1_p256_point_add(P1, P2, pt);
@@ -1444,12 +1821,97 @@ bool rf_2a4m1_sae_derive_pwe_from_pt(uint8_t pwe[RF_2A4M1_P256_POINT_LEN], const
 	uint8_t k[RF_2A4M1_SAE_KEY_LEN];
 	rf_2a4m1_p256_scalar_reduce_mod_nm1_plus1(val, k);
 	bool ok = rf_2a4m1_p256_point_mul(k, pt, pwe);
-	rf_2a4m1_crypto_wipe(k, sizeof k);   /* F12: PWE-derivation scalar consumed */
+	rf_2a4m1_crypto_wipe(k, sizeof k);   /* PWE-derivation scalar consumed */
 	return ok;
 }
 
-bool rf_2a4m1_sae_commit_pwe(struct rf_2a4m1_sae *s, const uint8_t pwe[RF_2A4M1_P256_POINT_LEN],
-                    const uint8_t rnd[RF_2A4M1_SAE_KEY_LEN], const uint8_t mask[RF_2A4M1_SAE_KEY_LEN])
+static const uint8_t RF_2A4M1_P256_PRIME_BE[RF_2A4M1_P256_COORD_LEN] = {
+	0xff,0xff,0xff,0xff, 0x00,0x00,0x00,0x01, 0x00,0x00,0x00,0x00, 0x00,0x00,0x00,0x00,
+	0x00,0x00,0x00,0x00, 0xff,0xff,0xff,0xff, 0xff,0xff,0xff,0xff, 0xff,0xff,0xff,0xff
+};
+
+bool rf_2a4m1_sae_derive_pwe_hnp(uint8_t pwe[RF_2A4M1_P256_POINT_LEN],
+                        const uint8_t *password, size_t password_len,
+                        const uint8_t *identifier, size_t identifier_len,
+                        const rf_2a4m1_mac_addr *mac_a, const rf_2a4m1_mac_addr *mac_b)
+{
+	/* salt (HMAC key) = MAX(A,B) ‖ MIN(A,B) — the two MACs ordered by value. */
+	int a_ge_b = 1;
+	for (int i = 0; i < RF_2A4M1_ETH_ALEN; i++) {
+		if (mac_a->a[i] != mac_b->a[i]) { a_ge_b = mac_a->a[i] > mac_b->a[i]; break; }
+	}
+	const rf_2a4m1_mac_addr *hi = a_ge_b ? mac_a : mac_b;
+	const rf_2a4m1_mac_addr *lo = a_ge_b ? mac_b : mac_a;
+	uint8_t maxmin[2 * RF_2A4M1_ETH_ALEN];
+	memcpy(maxmin, hi->a, RF_2A4M1_ETH_ALEN);
+	memcpy(maxmin + RF_2A4M1_ETH_ALEN, lo->a, RF_2A4M1_ETH_ALEN);
+
+	/* HMAC message = password [‖ identifier] ‖ counter (1 octet). */
+	uint8_t msg[256];
+	if (password_len > sizeof msg - 1 ||
+	    identifier_len > sizeof msg - 1 - password_len)
+		return false;                 /* overflow-safe bound (no size_t wrap) */
+	memcpy(msg, password, password_len);
+	if (identifier_len)
+		memcpy(msg + password_len, identifier, identifier_len);
+	size_t msg_len = password_len + identifier_len;   /* counter appended per-iteration */
+
+	bool     found    = false;
+	uint8_t  pwe_even[RF_2A4M1_P256_POINT_LEN];
+	uint8_t  save_lsb = 0;
+
+	/* counter is a single octet: run 1..255. found within the first few iters w.p. ~1
+	 * (each iter is a valid PWE with p≈1/2); we still run >= k for the timing rail. */
+	for (int c = 1; c <= 255 && (!found || c <= RF_2A4M1_SAE_HNP_MIN_ITER); c++) {
+		msg[msg_len] = (uint8_t)c;
+		uint8_t pwd_seed[RF_2A4M1_SHA256_DIGEST_LEN];
+		rf_2a4m1_hmac_sha256(maxmin, sizeof maxmin, msg, msg_len + 1, pwd_seed);
+		/* pwd-value = KDF-Length-256(pwd-seed, "SAE Hunting and Pecking", p). */
+		uint8_t pwd_value[RF_2A4M1_P256_COORD_LEN];
+		rf_2a4m1_ieee80211_kdf_length(pwd_seed, RF_2A4M1_SHA256_DIGEST_LEN,
+		                     "SAE Hunting and Pecking", 23,
+		                     RF_2A4M1_P256_PRIME_BE, sizeof RF_2A4M1_P256_PRIME_BE,
+		                     pwd_value, 256);
+		/* p256_point_from_x: false if pwd-value >= p OR x³−3x+b is a non-residue;
+		 * else returns the even-y root. Both failures == "no PWE this counter". */
+		uint8_t cand[RF_2A4M1_P256_POINT_LEN];
+		if (rf_2a4m1_p256_point_from_x(pwd_value, cand)) {
+			if (!found) {
+				memcpy(pwe_even, cand, RF_2A4M1_P256_POINT_LEN);
+				save_lsb = pwd_seed[RF_2A4M1_SHA256_DIGEST_LEN - 1] & 1u;   /* LSB(pwd-seed) */
+				found = true;
+			}
+		}
+		rf_2a4m1_crypto_wipe(pwd_seed, sizeof pwd_seed);      /* password-derived transient */
+		rf_2a4m1_crypto_wipe(pwd_value, sizeof pwd_value);
+		rf_2a4m1_crypto_wipe(cand, sizeof cand);
+	}
+	rf_2a4m1_crypto_wipe(msg, sizeof msg);                        /* raw password material */
+	if (!found)
+		return false;
+
+	/* PWE = (x, y) with LSB(y) == save. p256_point_from_x gave the even-y (LSB 0) root;
+	 * negate to the odd root iff save == 1. */
+	if (save_lsb)
+		rf_2a4m1_p256_point_negate(pwe_even, pwe);
+	else
+		memcpy(pwe, pwe_even, RF_2A4M1_P256_POINT_LEN);
+	rf_2a4m1_crypto_wipe(pwe_even, sizeof pwe_even);
+	return rf_2a4m1_p256_point_valid(pwe);
+}
+
+enum rf_2a4m1_sae_pwe_method rf_2a4m1_sae_pwe_method_for_peer_ex(const uint8_t *rsnxe, size_t rsnxe_len,
+                                               bool allow_hnp)
+{
+	if (rsnxe && rsnxe_len >= 1 && (rsnxe[0] & (1u << 5)))
+		return RF_2A4M1_SAE_PWE_H2E;
+	if (allow_hnp)
+		return RF_2A4M1_SAE_PWE_HNP;
+	return RF_2A4M1_SAE_PWE_REFUSE;   /* no unauth H&P fallback — refuse the connect */
+}
+
+bool rf_2a4m1_sae_commit_pwe_material(struct rf_2a4m1_sae *s, const uint8_t pwe[RF_2A4M1_P256_POINT_LEN],
+                             const uint8_t rnd[RF_2A4M1_SAE_KEY_LEN], const uint8_t mask[RF_2A4M1_SAE_KEY_LEN])
 {
 	if (!rf_2a4m1_p256_point_valid(pwe) || !rf_2a4m1_p256_scalar_valid(rnd) || !rf_2a4m1_p256_scalar_valid(mask))
 		return false;
@@ -1459,7 +1921,7 @@ bool rf_2a4m1_sae_commit_pwe(struct rf_2a4m1_sae *s, const uint8_t pwe[RF_2A4M1_
 	rf_2a4m1_p256_scalar_add_n(rnd, mask, s->commit_scalar);
 	if (!rf_2a4m1_p256_scalar_valid(s->commit_scalar))     /* reject the degenerate 0 */
 		return false;
-	{   /* F10: RFC 7664 §5.3 — commit-scalar must be > 1 */
+	{   /* RFC 7664 §5.3 — commit-scalar must be > 1 */
 		uint8_t one[RF_2A4M1_SAE_KEY_LEN] = { 0 };
 		one[RF_2A4M1_SAE_KEY_LEN - 1] = 1;
 		if (rf_2a4m1_crypto_ct_eq(s->commit_scalar, one, RF_2A4M1_SAE_KEY_LEN))
@@ -1471,40 +1933,94 @@ bool rf_2a4m1_sae_commit_pwe(struct rf_2a4m1_sae *s, const uint8_t pwe[RF_2A4M1_
 	if (!rf_2a4m1_p256_point_mul(mask, pwe, me))
 		return false;
 	rf_2a4m1_p256_point_negate(me, s->commit_element);
-	rf_2a4m1_crypto_wipe(me, sizeof me);     /* F12: mask*PWE intermediate consumed */
+	rf_2a4m1_crypto_wipe(me, sizeof me);     /* mask*PWE intermediate consumed */
 	s->have_keys = false;
 	return true;
 }
 
+bool rf_2a4m1_sae_commit_pwe(struct rf_2a4m1_sae *s, const uint8_t pwe[RF_2A4M1_P256_POINT_LEN])
+{
+	uint8_t rnd[RF_2A4M1_SAE_KEY_LEN], mask[RF_2A4M1_SAE_KEY_LEN];
+	bool ok = false;
+
+	for (int i = 0; i < RF_2A4M1_SAE_COMMIT_TRIES && !ok; i++) {
+		if (!rf_2a4m1_crypto_random_bytes(rnd, sizeof rnd) ||
+		    !rf_2a4m1_crypto_random_bytes(mask, sizeof mask))
+			break;                       /* no entropy -> no commit */
+		ok = rf_2a4m1_sae_commit_pwe_material(s, pwe, rnd, mask);
+	}
+	rf_2a4m1_crypto_wipe(rnd, sizeof rnd);
+	rf_2a4m1_crypto_wipe(mask, sizeof mask);
+	return ok;
+}
+
 bool rf_2a4m1_sae_commit(struct rf_2a4m1_sae *s, const uint8_t pt[RF_2A4M1_P256_POINT_LEN],
-                const rf_2a4m1_mac_addr *mac_a, const rf_2a4m1_mac_addr *mac_b,
-                const uint8_t rnd[RF_2A4M1_SAE_KEY_LEN], const uint8_t mask[RF_2A4M1_SAE_KEY_LEN])
+                const rf_2a4m1_mac_addr *mac_a, const rf_2a4m1_mac_addr *mac_b)
 {
 	uint8_t pwe[RF_2A4M1_P256_POINT_LEN];
+	bool ok;
+
 	if (!rf_2a4m1_sae_derive_pwe_from_pt(pwe, pt, mac_a, mac_b))
 		return false;
-	bool ok = rf_2a4m1_sae_commit_pwe(s, pwe, rnd, mask);
-	rf_2a4m1_crypto_wipe(pwe, sizeof pwe);   /* F12: local H2E PWE copy (s->pwe retains it) */
+	ok = rf_2a4m1_sae_commit_pwe(s, pwe);
+	rf_2a4m1_crypto_wipe(pwe, sizeof pwe);   /* local H2E PWE copy (s->pwe retains it) */
 	return ok;
 }
 
 bool rf_2a4m1_sae_process_commit(struct rf_2a4m1_sae *s, const uint8_t peer_scalar[RF_2A4M1_SAE_KEY_LEN],
                         const uint8_t peer_element[RF_2A4M1_P256_POINT_LEN])
 {
-	if (!rf_2a4m1_p256_scalar_valid(peer_scalar) || !rf_2a4m1_p256_point_valid(peer_element))
+	/* C17: WHICH check refused the peer's Commit. "sae_process_commit failed" was one
+	 * undifferentiated reason (dbg_fail_reason=2) and could not distinguish a refused
+	 * group, a scalar out of range, an element that is not on the curve, the RFC 7664
+	 * scalar>1 bound, a reflection, or an arithmetic failure on the KDF leg -- four of
+	 * which call for completely different fixes. Default 5 = reached the KDF leg and
+	 * failed there; the named checks below overwrite it. 0 = accepted.
+	 */
+	s->commit_reject = 5;
+	if (!rf_2a4m1_p256_scalar_valid(peer_scalar)) {
+		s->commit_reject = 1;   /* scalar out of range (0 or >= n) */
 		return false;
-	/* F5: reflection — reject a peer commit identical to our own (802.11 §12.4.5.4) */
+	}
+	if (!rf_2a4m1_p256_point_valid(peer_element)) {
+		s->commit_reject = 2;   /* element is not a valid point on P-256 */
+		return false;
+	}
+	{   /* F10 (peer side): RFC 7664 §5.3 — a commit-scalar must be > 1. p256_scalar_valid
+	     * rejects only 0 and >= n, so 1 slipped through. The identical bound is enforced on
+	     * OUR OWN scalar in sae_commit(); it was never applied to the peer's. */
+		uint8_t one[RF_2A4M1_SAE_KEY_LEN] = { 0 };
+		one[RF_2A4M1_SAE_KEY_LEN - 1] = 1;
+		if (rf_2a4m1_crypto_ct_eq(peer_scalar, one, RF_2A4M1_SAE_KEY_LEN)) {
+			s->commit_reject = 3;   /* peer scalar == 1 (RFC 7664 §5.3) */
+			return false;
+		}
+	}
+	/* reflection — reject a peer commit identical to our own (802.11 §12.4.5.4) */
 	if (rf_2a4m1_crypto_ct_eq(peer_scalar, s->commit_scalar, RF_2A4M1_SAE_KEY_LEN) &&
-	    rf_2a4m1_crypto_ct_eq(peer_element, s->commit_element, RF_2A4M1_P256_POINT_LEN))
+	    rf_2a4m1_crypto_ct_eq(peer_element, s->commit_element, RF_2A4M1_P256_POINT_LEN)) {
+		s->commit_reject = 4;   /* reflection: the peer Commit IS our own */
 		return false;
+	}
 	/* K = rand * (peer-scalar * PWE + peer-element); the shared secret k = K.x. */
 	uint8_t t[RF_2A4M1_P256_POINT_LEN], t2[RF_2A4M1_P256_POINT_LEN], K[RF_2A4M1_P256_POINT_LEN];
-	if (!rf_2a4m1_p256_point_mul(peer_scalar, s->pwe, t))
+	/* Each of these three early returns used to bypass the F12 wipe block at the end, leaving
+	 * t (= peer_scalar * PWE) and, on the last one, K (the shared secret itself) on the stack.
+	 * crypto.h states the rule as wipe "on every error-return path where it was populated" --
+	 * these were three violations of this file's own contract, on the failure paths an
+	 * attacker controls (a malformed peer element is what makes point_add fail). */
+	if (!rf_2a4m1_p256_point_mul(peer_scalar, s->pwe, t)) {
+		rf_2a4m1_crypto_wipe(t, sizeof t);
 		return false;
-	if (!rf_2a4m1_p256_point_add(t, peer_element, t2))
+	}
+	if (!rf_2a4m1_p256_point_add(t, peer_element, t2)) {
+		rf_2a4m1_crypto_wipe(t, sizeof t); rf_2a4m1_crypto_wipe(t2, sizeof t2);
 		return false;
-	if (!rf_2a4m1_p256_point_mul(s->rnd, t2, K))
+	}
+	if (!rf_2a4m1_p256_point_mul(s->rnd, t2, K)) {
+		rf_2a4m1_crypto_wipe(t, sizeof t); rf_2a4m1_crypto_wipe(t2, sizeof t2); rf_2a4m1_crypto_wipe(K, sizeof K);
 		return false;
+	}
 	const uint8_t *k = K;                          /* K.x = first 32 bytes */
 
 	/* keyseed = HMAC-SHA256(<0>^32, k) */
@@ -1524,7 +2040,7 @@ bool rf_2a4m1_sae_process_commit(struct rf_2a4m1_sae *s, const uint8_t peer_scal
 	memcpy(s->peer_scalar, peer_scalar, RF_2A4M1_SAE_KEY_LEN);
 	memcpy(s->peer_element, peer_element, RF_2A4M1_P256_POINT_LEN);
 	s->have_keys = true;
-	/* F12: wipe the shared-secret + key-derivation transients (KCK/PMK now live in s). */
+	/* wipe the shared-secret + key-derivation transients (KCK/PMK now live in s). */
 	rf_2a4m1_crypto_wipe(t, sizeof t);
 	rf_2a4m1_crypto_wipe(t2, sizeof t2);
 	rf_2a4m1_crypto_wipe(K, sizeof K);
@@ -1552,6 +2068,12 @@ void rf_2a4m1_sae_confirm(const struct rf_2a4m1_sae *s, uint16_t send_confirm, u
 {
 	rf_2a4m1_sae_cn(s->kck, send_confirm, s->commit_scalar, s->commit_element,
 	       s->peer_scalar, s->peer_element, out);
+}
+
+void rf_2a4m1_sae_wipe(struct rf_2a4m1_sae *s)
+{
+	if (s)
+		rf_2a4m1_crypto_wipe(s, sizeof *s);
 }
 
 bool rf_2a4m1_sae_verify_confirm(const struct rf_2a4m1_sae *s, uint16_t send_confirm,
@@ -1696,7 +2218,7 @@ void rf_2a4m1_pbkdf2_hmac_sha1(const uint8_t *pw, size_t pw_len,
 	size_t done = 0;
 
 	while (done < dk_len) {
-		uint8_t u[RF_2A4M1_SHA1_DIGEST_LEN], t[RF_2A4M1_SHA1_DIGEST_LEN];
+		uint8_t rf_2a4m1_u[RF_2A4M1_SHA1_DIGEST_LEN], t[RF_2A4M1_SHA1_DIGEST_LEN];
 		/* U1 = PRF(pw, salt || INT(counter)) — salt+4 must fit `block`. WPA2 SSIDs
 		 * are <= 32 octets, well within SHA1_BLOCK_LEN; a longer salt is rejected
 		 * by clamping (the WPA2 caller never exceeds it). */
@@ -1708,12 +2230,12 @@ void rf_2a4m1_pbkdf2_hmac_sha1(const uint8_t *pw, size_t pw_len,
 		block[sl + 1] = (uint8_t)(counter >> 16);
 		block[sl + 2] = (uint8_t)(counter >> 8);
 		block[sl + 3] = (uint8_t)counter;
-		rf_2a4m1_hmac_sha1(pw, pw_len, block, sl + 4, u);
-		memcpy(t, u, RF_2A4M1_SHA1_DIGEST_LEN);
+		rf_2a4m1_hmac_sha1(pw, pw_len, block, sl + 4, rf_2a4m1_u);
+		memcpy(t, rf_2a4m1_u, RF_2A4M1_SHA1_DIGEST_LEN);
 		for (uint32_t j = 1; j < iter; j++) {
-			rf_2a4m1_hmac_sha1(pw, pw_len, u, RF_2A4M1_SHA1_DIGEST_LEN, u);
+			rf_2a4m1_hmac_sha1(pw, pw_len, rf_2a4m1_u, RF_2A4M1_SHA1_DIGEST_LEN, rf_2a4m1_u);
 			for (int k = 0; k < RF_2A4M1_SHA1_DIGEST_LEN; k++)
-				t[k] ^= u[k];
+				t[k] ^= rf_2a4m1_u[k];
 		}
 		size_t take = dk_len - done;
 		if (take > RF_2A4M1_SHA1_DIGEST_LEN)
@@ -1792,7 +2314,7 @@ void rf_2a4m1_wpa_derive_ptk(const uint8_t pmk[RF_2A4M1_WPA_PMK_LEN],
 	              data, p, ptk, RF_2A4M1_WPA_PTK_LEN);
 }
 
-static const uint32_t RF_2A4M1_K256[64] = {
+static const uint32_t RF_2A4M1_K256[64] RF_2A4M1_FW_SWAP32 = {
 	0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u,
 	0x923f82a4u, 0xab1c5ed5u, 0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u,
 	0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u, 0xe49b69c1u, 0xefbe4786u,
@@ -2031,4 +2553,84 @@ void rf_2a4m1_ieee80211_kdf_length(const uint8_t *rf_2a4m1_key, size_t key_len,
 		out[out_len - 1] &= (uint8_t)(0xff << (8 - rem));
 	}
 }
+
+static void rf_2a4m1_real_data_crypt(uint8_t *buf, size_t len, const uint8_t *tk,
+                            const rf_2a4m1_mac_addr *src, uint64_t pn)
+{
+	struct rf_2a4m1_aes128_ctx c;
+	uint8_t ctr[16], ks[16], dk[16];
+	/* DOMAIN SEPARATION -- do not remove. The Temporal Key ALSO keys the PMF management path's
+	 * CCMP (connect.c protected-Action and protected-Deauth), whose confidentiality layer is
+	 * likewise AES-CTR under the SAME tk with its own counter (mgmt_tx_pn) that starts at 0 and
+	 * is never reset alongside data_tx_pn. Two independent CTR streams under one key collide the
+	 * instant their counter blocks do, and the only thing separating them was that CCM's first
+	 * octet is 0x01 while ours is A2[0] -- which would have to be a group address to equal 0x01.
+	 * That is an accident of MAC addressing, not an invariant, and it would break under a
+	 * locally-administered address or any future reordering of this counter block.
+	 *
+	 * So derive a DISTINCT data-plane key with a one-block PRF, AES(tk, fixed domain block), and
+	 * key the stream with that. The two streams are then unrelated regardless of counter layout. */
+	static const uint8_t rf_2a4m1_domain[16] = {
+		's','8','0','2','1','x','-','d','a','t','a','-','p','l','n',0x01 };
+	if (!buf || !len || !tk || !src)
+		return;
+	rf_2a4m1_aes128_init(&c, tk);
+	rf_2a4m1_aes128_encrypt_block(&c, rf_2a4m1_domain, dk);
+	rf_2a4m1_aes128_init(&c, dk);
+	memcpy(ctr, src->a, RF_2A4M1_ETH_ALEN);
+	for (int i = 0; i < 6; i++)
+		ctr[RF_2A4M1_ETH_ALEN + i] = (uint8_t)(pn >> (8 * (5 - i)));
+	for (size_t off = 0; off < len; off += 16) {
+		uint32_t blk = (uint32_t)(off / 16);
+		ctr[12] = (uint8_t)(blk >> 24); ctr[13] = (uint8_t)(blk >> 16);
+		ctr[14] = (uint8_t)(blk >> 8);  ctr[15] = (uint8_t)blk;
+		rf_2a4m1_aes128_encrypt_block(&c, ctr, ks);
+		size_t n = len - off < 16 ? len - off : 16;
+		for (size_t j = 0; j < n; j++)
+			buf[off + j] ^= ks[j];
+	}
+	rf_2a4m1_crypto_wipe(ks, sizeof ks);
+	rf_2a4m1_crypto_wipe(dk, sizeof dk);
+	rf_2a4m1_crypto_wipe(&c, sizeof c);
+}
+
+static void rf_2a4m1_real_kdf(uint8_t ptk[RF_2A4M1_SME_PTK_LEN], const uint8_t *pmk,
+                     const uint8_t anonce[RF_2A4M1_SME_NONCE_LEN], const uint8_t snonce[RF_2A4M1_SME_NONCE_LEN],
+                     const rf_2a4m1_mac_addr *a, const rf_2a4m1_mac_addr *b)
+{
+	/* The on-wire 4-way nonce is now the full 32-octet Key Nonce, so pass it straight to
+	 * wpa_derive_ptk — the old 8->32 zero-extend pad is gone. wpa_derive_ptk canonicalizes
+	 * MAC + nonce order, so both peers agree. */
+	_Static_assert(RF_2A4M1_SME_NONCE_LEN == RF_2A4M1_WPA_NONCE_LEN,
+	               "4-way nonce must be the full 32-octet WPA Key Nonce");
+	rf_2a4m1_wpa_derive_ptk(pmk, a, b, anonce, snonce, ptk);
+}
+
+static void rf_2a4m1_real_mic(uint8_t out[RF_2A4M1_SME_MIC_LEN], const uint8_t *kck,
+                     const uint8_t *frame, size_t len)
+{
+	uint8_t full[RF_2A4M1_SHA1_DIGEST_LEN];
+	rf_2a4m1_hmac_sha1(kck, RF_2A4M1_SME_KCK_LEN, frame, len, full);   /* HMAC-SHA1-128: first 16 octets */
+	memcpy(out, full, RF_2A4M1_SME_MIC_LEN);
+}
+
+static size_t rf_2a4m1_real_key_wrap(uint8_t *out, size_t out_cap, const uint8_t *kek,
+                            const uint8_t *in, size_t in_len)
+{
+	return rf_2a4m1_aes_key_wrap(kek, in, in_len, out, out_cap);
+}
+
+static size_t rf_2a4m1_real_key_unwrap(uint8_t *out, size_t out_cap, const uint8_t *kek,
+                              const uint8_t *in, size_t in_len)
+{
+	return rf_2a4m1_aes_key_unwrap(kek, in, in_len, out, out_cap);
+}
+
+const struct rf_2a4m1_sme_crypto rf_2a4m1_sme_crypto_real = {
+	.kdf        = rf_2a4m1_real_kdf,
+	.mic        = rf_2a4m1_real_mic,
+	.key_wrap   = rf_2a4m1_real_key_wrap,
+	.key_unwrap = rf_2a4m1_real_key_unwrap,
+	.data_crypt = rf_2a4m1_real_data_crypt,
+};
 

@@ -1,4 +1,4 @@
-<!-- SPDX-License-Identifier: LicenseRef-Proprietary -->
+<!-- SPDX-License-Identifier: GPL-2.0-only -->
 
 # `firmware/` — the on-chip firmware image
 
