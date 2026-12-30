@@ -22,6 +22,10 @@
 #define RF_2A4M1_HTO_INFO       1
 #define RF_2A4M1_HTO_BASIC_MCS  6
 
+/* file-local forward declarations */
+static void rf_2a4m1_reorder_advance_one(struct rf_2a4m1_reorder_buf *rb);
+static void rf_2a4m1_reorder_release_front(struct rf_2a4m1_reorder_buf *rb);
+
 size_t rf_2a4m1_ba_build_addba_req(uint8_t *out, size_t cap, uint8_t dialog_token, uint8_t tid,
                           bool amsdu, bool immediate, uint16_t buf_size,
                           uint16_t timeout, uint16_t ssn)
@@ -178,12 +182,50 @@ void rf_2a4m1_ba_reorder_init(struct rf_2a4m1_reorder_buf *rb, uint16_t ssn, uin
 	if (win_size > BA_MAX_WIN)  win_size = BA_MAX_WIN;
 	rb->win_start = (uint16_t)(ssn & 0x0fff);
 	rb->win_size  = win_size;
+	rb->hole_since_ms      = 0u;
+	rb->reorder_timeout_ms = BA_REORDER_TIMEOUT_MS;
+	rb->hole_armed         = false;
 	rb->deliver   = deliver;
 	rb->ctx       = ctx;
 	for (uint16_t i = 0; i < BA_MAX_WIN; i++) {
 		rb->present[i] = false;
 		rb->sn[i]      = 0;
 	}
+}
+
+static void rf_2a4m1_reorder_advance_one(struct rf_2a4m1_reorder_buf *rb)
+{
+	for (uint16_t i = 0; i + 1 < rb->win_size; i++) {
+		rb->present[i] = rb->present[i + 1];
+		rb->sn[i]      = rb->sn[i + 1];
+	}
+	rb->present[rb->win_size - 1] = false;
+	rb->sn[rb->win_size - 1]      = 0;
+	rb->win_start = (uint16_t)((rb->win_start + 1) & 0x0fff);
+}
+
+static void rf_2a4m1_reorder_release_front(struct rf_2a4m1_reorder_buf *rb)
+{
+	while (rb->present[0]) {
+		if (rb->deliver)
+			rb->deliver(rb->ctx, rb->win_start);
+		rf_2a4m1_reorder_advance_one(rb);
+	}
+}
+
+void rf_2a4m1_ba_reorder_release_hole(struct rf_2a4m1_reorder_buf *rb)
+{
+	if (!rb)
+		return;
+	/* The MPDU at WinStartB is declared lost: step PAST it (one SN) and release
+	 * whatever is now consecutive. This is mac80211's reorder-timeout release
+	 * (ieee80211_release_reorder_timeout), and it is NOT ba_reorder_flush: flush
+	 * moves WinStartB forward by a WHOLE window, which — used as a hole timeout —
+	 * throws WinStartB ahead of the peer's live sequence numbers, after which every
+	 * real MPDU is "below the window" and is rejected as a duplicate. Measured on
+	 * rejected against 611 delivered, and an 86.6 % ICMP-flood loss. */
+	rf_2a4m1_reorder_advance_one(rb);
+	rf_2a4m1_reorder_release_front(rb);
 }
 
 void rf_2a4m1_ba_reorder_flush(struct rf_2a4m1_reorder_buf *rb)
@@ -199,7 +241,56 @@ void rf_2a4m1_ba_reorder_flush(struct rf_2a4m1_reorder_buf *rb)
 		rb->sn[i]      = 0;
 	}
 	/* WinStartB moves past everything flushed. */
-	rb->win_start = (uint16_t)((rb->win_start + rb->win_size) & 0x0fff);
+	rb->win_start  = (uint16_t)((rb->win_start + rb->win_size) & 0x0fff);
+	rb->hole_armed = false;
+	rb->hole_since_ms = 0u;
+}
+
+uint16_t rf_2a4m1_ba_reorder_pending(const struct rf_2a4m1_reorder_buf *rb)
+{
+	uint16_t n = 0;
+	if (!rb)
+		return 0;
+	for (uint16_t i = 0; i < rb->win_size; i++)
+		if (rb->present[i])
+			n++;
+	return n;
+}
+
+uint32_t rf_2a4m1_ba_reorder_poll(struct rf_2a4m1_reorder_buf *rb, uint64_t now_ms)
+{
+	uint32_t timeout_ms;
+	if (!rb || !rb->hole_armed)
+		return 0u;
+	if (rf_2a4m1_ba_reorder_pending(rb) == 0u) {
+		rb->hole_armed = false;
+		rb->hole_since_ms = 0u;
+		return 0u;
+	}
+	timeout_ms = rb->reorder_timeout_ms ? rb->reorder_timeout_ms : BA_REORDER_TIMEOUT_MS;
+	if (now_ms < rb->hole_since_ms || (now_ms - rb->hole_since_ms) < (uint64_t)timeout_ms)
+		return 0u;
+	rf_2a4m1_ba_reorder_release_hole(rb);
+	if (rf_2a4m1_ba_reorder_pending(rb) > 0u) {
+		/* Re-anchor for the next hole behind this one rather than flushing all. */
+		rb->hole_since_ms = now_ms;
+		rb->hole_armed = true;
+	} else {
+		rb->hole_armed = false;
+		rb->hole_since_ms = 0u;
+	}
+	return 1u;
+}
+
+int rf_2a4m1_ba_reorder_next_deadline_ms(const struct rf_2a4m1_reorder_buf *rb, uint64_t *out_ms)
+{
+	uint32_t timeout_ms;
+	if (!rb || !rb->hole_armed || rf_2a4m1_ba_reorder_pending(rb) == 0u)
+		return 0;
+	timeout_ms = rb->reorder_timeout_ms ? rb->reorder_timeout_ms : BA_REORDER_TIMEOUT_MS;
+	if (out_ms)
+		*out_ms = rb->hole_since_ms + (uint64_t)timeout_ms;
+	return 1;
 }
 
 size_t rf_2a4m1_ht_cap_build(uint8_t *out, size_t cap, const struct rf_2a4m1_ht_cap *c)

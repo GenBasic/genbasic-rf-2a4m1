@@ -16,6 +16,7 @@
 
 /* file-local forward declarations */
 static int rf_2a4m1_tdls_bcmp(const uint8_t *a, const uint8_t *b, size_t n);
+static size_t rf_2a4m1_tdls_effective_tpk_len(const struct rf_2a4m1_tdls_peer *p);
 static size_t rf_2a4m1_tdls_put_enc_hdr(uint8_t *out, size_t cap, uint8_t action);
 static void rf_2a4m1_tdls_frame_mic(const struct rf_2a4m1_tdls_peer *p, const struct rf_2a4m1_tdls_ftie *f,
                            const struct rf_2a4m1_tdls_link_id *lid, uint32_t key_lifetime,
@@ -144,12 +145,14 @@ bool rf_2a4m1_tdls_ftie_parse(const uint8_t *ie, size_t len, struct rf_2a4m1_tdl
 	return true;
 }
 
-void rf_2a4m1_tdls_derive_tpk(const uint8_t snonce[RF_2A4M1_TDLS_NONCE_LEN], const uint8_t anonce[RF_2A4M1_TDLS_NONCE_LEN],
-                     const rf_2a4m1_mac_addr *mac_i, const rf_2a4m1_mac_addr *mac_r, const rf_2a4m1_mac_addr *bssid,
-                     uint8_t tpk[RF_2A4M1_TDLS_TPK_LEN])
+bool rf_2a4m1_tdls_derive_tpk_len(const uint8_t snonce[RF_2A4M1_TDLS_NONCE_LEN], const uint8_t anonce[RF_2A4M1_TDLS_NONCE_LEN],
+                         const rf_2a4m1_mac_addr *mac_i, const rf_2a4m1_mac_addr *mac_r, const rf_2a4m1_mac_addr *bssid,
+                         uint8_t *tpk, size_t tpk_len)
 {
 	if (!snonce || !anonce || !mac_i || !mac_r || !bssid || !tpk)
-		return;
+		return false;
+	if (tpk_len != RF_2A4M1_TDLS_TPK_LEN && tpk_len != RF_2A4M1_TDLS_TPK256_LEN)
+		return false;
 
 	/* TPK-Key-Input = SHA-256(min(SNonce,ANonce) || max(SNonce,ANonce)). */
 	uint8_t nbuf[2 * RF_2A4M1_TDLS_NONCE_LEN];
@@ -174,12 +177,14 @@ void rf_2a4m1_tdls_derive_tpk(const uint8_t snonce[RF_2A4M1_TDLS_NONCE_LEN], con
 	}
 	memcpy(&ctx[2 * RF_2A4M1_ETH_ALEN], bssid->a, RF_2A4M1_ETH_ALEN);
 
-	/* TPK = KDF-256(TPK-Key-Input, "TDLS PMK", ctx). */
+	/* TPK = KDF-(256|384)(TPK-Key-Input, "TDLS PMK", ctx). */
 	rf_2a4m1_ieee80211_kdf_length(key_input, sizeof key_input, "TDLS PMK", 8, ctx, sizeof ctx,
-	                     tpk, RF_2A4M1_TDLS_TPK_LEN * 8);
+	                     tpk, tpk_len * 8);
 
 	rf_2a4m1_crypto_wipe(key_input, sizeof key_input);
 	rf_2a4m1_crypto_wipe(nbuf, sizeof nbuf);
+	rf_2a4m1_crypto_wipe(ctx, sizeof ctx);
+	return true;
 }
 
 void rf_2a4m1_tdls_ftie_mic(const uint8_t kck[RF_2A4M1_TDLS_TPK_KCK_LEN],
@@ -425,6 +430,21 @@ void rf_2a4m1_tdls_peer_init(struct rf_2a4m1_tdls_peer *p, const rf_2a4m1_mac_ad
 	p->lid.resp_addr = is_initiator ? *peer : *self;
 }
 
+static size_t rf_2a4m1_tdls_effective_tpk_len(const struct rf_2a4m1_tdls_peer *p)
+{
+	return (p && p->tpk_len == RF_2A4M1_TDLS_TPK256_LEN) ? RF_2A4M1_TDLS_TPK256_LEN : RF_2A4M1_TDLS_TPK_LEN;
+}
+
+bool rf_2a4m1_tdls_peer_set_tpk_len(struct rf_2a4m1_tdls_peer *p, size_t tpk_len)
+{
+	if (!p || p->state != RF_2A4M1_TDLS_IDLE)
+		return false;
+	if (tpk_len != RF_2A4M1_TDLS_TPK_LEN && tpk_len != RF_2A4M1_TDLS_TPK256_LEN)
+		return false;
+	p->tpk_len = (uint8_t)tpk_len;
+	return true;
+}
+
 size_t rf_2a4m1_tdls_on_setup_req(struct rf_2a4m1_tdls_peer *p, const uint8_t *in, size_t len,
                          const uint8_t anonce[RF_2A4M1_TDLS_NONCE_LEN], uint8_t *out, size_t cap)
 {
@@ -439,9 +459,16 @@ size_t rf_2a4m1_tdls_on_setup_req(struct rf_2a4m1_tdls_peer *p, const uint8_t *i
 	if (!rf_2a4m1_tdls_link_id_eq(&req.lid, &p->lid))         /* a frame for a different direct link */
 		return 0;
 
+	/* The initiator chooses the TPK lifetime. Every MIC on this link covers it, so the responder
+	 * takes it over and both sides expire the key together. */
+	p->key_lifetime = req.key_lifetime;
 	memcpy(p->snonce, req.ftie.snonce, RF_2A4M1_TDLS_NONCE_LEN);
 	memcpy(p->anonce, anonce, RF_2A4M1_TDLS_NONCE_LEN);
-	rf_2a4m1_tdls_derive_tpk(p->snonce, p->anonce, &p->lid.init_addr, &p->lid.resp_addr, &p->bssid, p->tpk);
+	size_t tlen = rf_2a4m1_tdls_effective_tpk_len(p);
+	if (!rf_2a4m1_tdls_derive_tpk_len(p->snonce, p->anonce, &p->lid.init_addr, &p->lid.resp_addr,
+	                         &p->bssid, p->tpk, tlen))
+		return 0;
+	p->tpk_len = (uint8_t)tlen;
 	p->have_tpk = true;
 	p->dialog_token = req.dialog_token;
 
@@ -480,14 +507,18 @@ size_t rf_2a4m1_tdls_on_setup_resp(struct rf_2a4m1_tdls_peer *p, const uint8_t *
 		return 0;
 	if (!rf_2a4m1_crypto_ct_eq(resp.ftie.snonce, p->snonce, RF_2A4M1_TDLS_NONCE_LEN))   /* our SNonce echoed back */
 		return 0;
+	if (resp.key_lifetime != p->key_lifetime)        /* the responder must repeat our lifetime */
+		return 0;
 
 	/* Derive the TPK into a LOCAL buffer + verify the Response MIC BEFORE committing state:
 	 * a MIC failure must not advance the FSM. */
-	uint8_t tpk[RF_2A4M1_TDLS_TPK_LEN];
-	rf_2a4m1_tdls_derive_tpk(p->snonce, resp.ftie.anonce, &p->lid.init_addr, &p->lid.resp_addr,
-	                &p->bssid, tpk);
+	size_t tlen = rf_2a4m1_tdls_effective_tpk_len(p);
+	uint8_t tpk[RF_2A4M1_TDLS_TPK256_LEN];
+	if (!rf_2a4m1_tdls_derive_tpk_len(p->snonce, resp.ftie.anonce, &p->lid.init_addr, &p->lid.resp_addr,
+	                         &p->bssid, tpk, tlen))
+		return 0;
 	struct rf_2a4m1_tdls_peer probe = *p;
-	memcpy(probe.tpk, tpk, RF_2A4M1_TDLS_TPK_LEN);
+	memcpy(probe.tpk, tpk, tlen);
 	uint8_t expect[RF_2A4M1_TDLS_MIC_LEN];
 	rf_2a4m1_tdls_frame_mic(&probe, &resp.ftie, &resp.lid, resp.key_lifetime, RF_2A4M1_TDLS_MIC_SEQ_RESP, expect);
 	rf_2a4m1_crypto_wipe(probe.tpk, sizeof probe.tpk);        /* never leave TPK on the stack */
@@ -497,7 +528,8 @@ size_t rf_2a4m1_tdls_on_setup_resp(struct rf_2a4m1_tdls_peer *p, const uint8_t *
 	}
 
 	memcpy(p->anonce, resp.ftie.anonce, RF_2A4M1_TDLS_NONCE_LEN);
-	memcpy(p->tpk, tpk, RF_2A4M1_TDLS_TPK_LEN);
+	memcpy(p->tpk, tpk, tlen);
+	p->tpk_len = (uint8_t)tlen;
 	p->have_tpk = true;
 	rf_2a4m1_crypto_wipe(tpk, sizeof tpk);
 
@@ -531,6 +563,8 @@ bool rf_2a4m1_tdls_on_setup_confirm(struct rf_2a4m1_tdls_peer *p, const uint8_t 
 	if (conf.status != 0 || conf.dialog_token != p->dialog_token)
 		return false;
 	if (!rf_2a4m1_tdls_link_id_eq(&conf.lid, &p->lid))
+		return false;
+	if (conf.key_lifetime != p->key_lifetime)
 		return false;
 
 	uint8_t expect[RF_2A4M1_TDLS_MIC_LEN];

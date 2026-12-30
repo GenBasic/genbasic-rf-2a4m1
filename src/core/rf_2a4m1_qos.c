@@ -685,8 +685,9 @@ void rf_2a4m1_ap_ps_note_tx(struct rf_2a4m1_ap_ps_sta *s, const uint8_t *msdu, u
 		 * Overwrite the oldest rather than lose the new one — the newer frame is
 		 * the one a report will come back for. */
 		free_i = oldest;
-		s->it_direct[free_i] = false;
 	}
+	if (fresh)
+		s->it_direct[free_i] = false;   /* a recycled slot still has the last frame's flag */
 	s->it_used[free_i] = true;
 	s->it_seq11[free_i] = seq11;
 	s->it[free_i].len = len;
@@ -734,7 +735,15 @@ static bool rf_2a4m1_ap_ps_put_head(struct rf_2a4m1_ap_ps_sta *s, const uint8_t 
 	fr->seq11 = seq11;
 	fr->from_direct = from_direct;
 	fr->first_ms = first_ms;
+	/* Both callers pass s->it[i].data (the in-flight table, i from the bounded
+	 * ap_ps_inflight_find) and fr is &s->f[head] (the ring): two distinct member arrays of
+	 * *s, so the buffers cannot overlap. gcc -fanalyzer reports
+	 * -Wanalyzer-overlapping-buffers on this copy anyway (2026-12-07, path through
+	 * ap_ps_tx_report); scoped to this one copy so a real overlap elsewhere still fails. */
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wanalyzer-overlapping-buffers"
 	memcpy(fr->data, msdu, len);
+#pragma GCC diagnostic pop
 	s->n_queued++;
 	return true;
 }

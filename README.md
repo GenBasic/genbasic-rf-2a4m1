@@ -8,11 +8,12 @@
 It follows the standard open-driver + on-device-firmware model — an open,
 source-built kernel module plus a firmware image the device runs:
 
-- **`rf-2a4m1-dkms`** — a **GPL** `cfg80211` kernel module. DKMS builds it from
-  source against whatever stable kernel is installed, so the package is
-  architecture-independent and rebuilds automatically on every kernel upgrade.
-- **`rf-2a4m1-firmware`** — the firmware image `rf-2a4m1.bin` that the adapter
-  runs. It is loaded at runtime and is never linked into the kernel module.
+- **`rf-2a4m1-dkms`** — a single architecture-independent package carrying both
+  the **GPL** `cfg80211` kernel module source and the paired firmware image
+  `rf-2a4m1.bin` from one `VERSION`. DKMS compiles the module from source
+  against whatever stable kernel is installed and rebuilds automatically on
+  every kernel upgrade; the firmware image is loaded at runtime and is never
+  linked into the kernel module.
 
 ## Capabilities
 
@@ -40,10 +41,10 @@ added in subsequent commits.
 
 ```sh
 # Debian/Ubuntu
-sudo apt install ./rf-2a4m1-dkms_<ver>_all.deb ./rf-2a4m1-firmware_<ver>_all.deb
+sudo apt install ./rf-2a4m1-dkms_<ver>_all.deb
 
 # RHEL/Alma/Rocky/Fedora
-sudo dnf install ./rf-2a4m1-<ver>-1.noarch.rpm ./rf-2a4m1-firmware-<ver>-1.noarch.rpm
+sudo dnf install ./rf-2a4m1-<ver>-1.noarch.rpm
 ```
 
 DKMS compiles `rf-2a4m1.ko` against the running kernel and every installed
@@ -61,10 +62,9 @@ sudo insmod rf-2a4m1.ko
 ## Driver binding
 
 The adapter shares a USB device-ID range with an in-kernel driver, so the
-firmware package ships `/etc/modprobe.d/rf-2a4m1.conf` to ensure `rf_2a4m1`
-claims the device. On a host that must also run other devices in that ID range,
-use the optional `driver_override` rule instead of the global blacklist — see
-`conf/`.
+package ships `/etc/modprobe.d/rf-2a4m1.conf` to ensure `rf_2a4m1` claims the
+device. On a host that must also run other devices in that ID range, use the
+optional `driver_override` rule instead of the global blacklist — see `conf/`.
 
 ## Layout
 
@@ -72,7 +72,7 @@ use the optional `driver_override` rule instead of the global blacklist — see
 |------|----------|
 | `src/` | the GPL `cfg80211` driver source |
 | `firmware/` | the firmware image `rf-2a4m1.bin` + its build |
-| `packaging/` | `rf-2a4m1-dkms` + `rf-2a4m1-firmware` `.deb` / `.rpm` sources |
+| `packaging/` | unified `rf-2a4m1-dkms` `.deb` / `.rpm` packaging sources |
 | `conf/` | modprobe / modules-load / udev integration |
 | `ci/` | the build matrix |
 

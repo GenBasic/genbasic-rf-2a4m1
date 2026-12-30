@@ -1,5 +1,7 @@
-src/*        usr/src/rf-2a4m1-#MODULE_VERSION#/src/
-Kbuild       usr/src/rf-2a4m1-#MODULE_VERSION#/
-Makefile     usr/src/rf-2a4m1-#MODULE_VERSION#/
-dkms.conf    usr/src/rf-2a4m1-#MODULE_VERSION#/
-VERSION      usr/src/rf-2a4m1-#MODULE_VERSION#/
+src/*                            usr/src/rf-2a4m1-#MODULE_VERSION#/src/
+Kbuild                           usr/src/rf-2a4m1-#MODULE_VERSION#/
+Makefile                         usr/src/rf-2a4m1-#MODULE_VERSION#/
+dkms.conf                        usr/src/rf-2a4m1-#MODULE_VERSION#/
+VERSION                          usr/src/rf-2a4m1-#MODULE_VERSION#/
+firmware/rf-2a4m1.bin            lib/firmware/rf-2a4m1/
+conf/modprobe.d/rf-2a4m1.conf    etc/modprobe.d/

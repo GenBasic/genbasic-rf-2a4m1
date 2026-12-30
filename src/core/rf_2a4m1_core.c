@@ -29,6 +29,7 @@ static void rf_2a4m1_emit_one_rule(uint8_t *r, uint8_t action, uint16_t offset,
 			  const uint8_t *pattern, uint32_t pat_len);
 static void rf_2a4m1_fwc_wr_le16(uint8_t *p, uint16_t v);
 static void rf_2a4m1_fwc_wr_le32(uint8_t *p, uint32_t v);
+static void rf_2a4m1_slot_remove_at(struct rf_2a4m1_core_timer_table *t, uint32_t idx);
 static void rf_2a4m1_wr_hdr(struct rf_2a4m1_wr *w, uint8_t stype, const rf_2a4m1_mac_addr *da,
                    const rf_2a4m1_mac_addr *sa, const rf_2a4m1_mac_addr *bssid, uint16_t seq_ctrl);
 static void rf_2a4m1_wr_le(uint8_t *p, uint64_t v, unsigned n);
@@ -516,6 +517,124 @@ bool rf_2a4m1_mgmt_parse_beacon(const uint8_t *body, uint16_t blen, struct rf_2a
 	return true;
 }
 
+void rf_2a4m1_core_timer_table_init(struct rf_2a4m1_core_timer_table *t)
+{
+	if (!t)
+		return;
+	t->count = 0u;
+}
+
+static void rf_2a4m1_slot_remove_at(struct rf_2a4m1_core_timer_table *t, uint32_t idx)
+{
+	uint32_t i;
+
+	for (i = idx; i + 1u < t->count; i++)
+		t->slots[i] = t->slots[i + 1u];
+	t->count--;
+}
+
+int rf_2a4m1_core_timer_cancel(struct rf_2a4m1_core_timer_table *t, uint32_t id)
+{
+	uint32_t i;
+
+	if (!t)
+		return 0;
+	for (i = 0u; i < t->count; i++) {
+		if (t->slots[i].id == id) {
+			rf_2a4m1_slot_remove_at(t, i);
+			return 1;
+		}
+	}
+	return 0;
+}
+
+int rf_2a4m1_core_timer_arm(struct rf_2a4m1_core_timer_table *t, uint32_t id,
+		   uint64_t deadline_ms, core_timer_cb_t cb, void *ctx)
+{
+	uint32_t pos, i;
+
+	if (!t || !cb)
+		return -1;
+
+	/* Re-arming an existing id replaces it in place without requiring a free slot. */
+	(void)rf_2a4m1_core_timer_cancel(t, id);
+
+	if (t->count >= CORE_TIMER_MAX_SLOTS)
+		return -1;
+
+	/* Maintain ascending order by (deadline_ms, id) for deterministic firing. */
+	pos = t->count;
+	for (i = 0u; i < t->count; i++) {
+		if (deadline_ms < t->slots[i].deadline_ms ||
+		    (deadline_ms == t->slots[i].deadline_ms && id < t->slots[i].id)) {
+			pos = i;
+			break;
+		}
+	}
+	for (i = t->count; i > pos; i--)
+		t->slots[i] = t->slots[i - 1u];
+
+	t->slots[pos].deadline_ms = deadline_ms;
+	t->slots[pos].cb          = cb;
+	t->slots[pos].ctx         = ctx;
+	t->slots[pos].id          = id;
+	t->count++;
+	return 0;
+}
+
+int rf_2a4m1_core_timer_arm_in(struct rf_2a4m1_core_timer_table *t, uint32_t id,
+		      uint64_t now_ms, uint32_t delay_ms,
+		      core_timer_cb_t cb, void *ctx)
+{
+	uint64_t d = (uint64_t)delay_ms;
+	uint64_t max_ms = ~(uint64_t)0u;
+	uint64_t deadline = (max_ms - now_ms < d) ? max_ms : (now_ms + d);
+
+	return rf_2a4m1_core_timer_arm(t, id, deadline, cb, ctx);
+}
+
+int rf_2a4m1_core_timer_pending(const struct rf_2a4m1_core_timer_table *t, uint32_t id)
+{
+	uint32_t i;
+
+	if (!t)
+		return 0;
+	for (i = 0u; i < t->count; i++) {
+		if (t->slots[i].id == id)
+			return 1;
+	}
+	return 0;
+}
+
+int rf_2a4m1_core_timers_next_ms(const struct rf_2a4m1_core_timer_table *t,
+			uint64_t *out_deadline_ms)
+{
+	if (!t || t->count == 0u)
+		return 0;
+	if (out_deadline_ms)
+		*out_deadline_ms = t->slots[0].deadline_ms;
+	return 1;
+}
+
+uint32_t rf_2a4m1_core_timers_run(struct rf_2a4m1_core_timer_table *t, uint64_t now_ms)
+{
+	uint32_t fired = 0u;
+
+	if (!t)
+		return 0u;
+	while (t->count > 0u &&
+	       t->slots[0].deadline_ms <= now_ms &&
+	       fired < CORE_TIMER_MAX_FIRES_PER_RUN) {
+		struct rf_2a4m1_core_timer_slot s = t->slots[0];
+
+		/* Pop before callback so self-rearm / self-cancel / other-cancel are safe. */
+		rf_2a4m1_slot_remove_at(t, 0u);
+		fired++;
+		s.cb(s.ctx, s.id, now_ms);
+	}
+	return fired;
+}
+
 void rf_2a4m1_wnm_sleep_sta_wipe(struct rf_2a4m1_wnm_sleep_sta *s)
 {
 	if (!s)
@@ -530,13 +649,17 @@ void rf_2a4m1_wnm_sleep_sta_wipe(struct rf_2a4m1_wnm_sleep_sta *s)
 	 *
 	 * The state returns to ACTIVE: a context with no keys must not be left claiming SLEEPING,
 	 * because wnm_sleep_sta_exit() would then build an Exit request for a session that is gone. */
-	rf_2a4m1_crypto_wipe(s->gtk.rf_2a4m1_key, WNM_GTK_LEN);
+	rf_2a4m1_crypto_wipe(s->gtk.rf_2a4m1_key, sizeof s->gtk.rf_2a4m1_key);
 	s->gtk.installed = false;
 	s->gtk.key_id = 0;
 	s->gtk.len = 0;
 	rf_2a4m1_crypto_wipe(s->gtk.rsc, WNM_GTK_RSC_LEN);
 	rf_2a4m1_pmf_igtk_wipe(&s->igtk);
+	rf_2a4m1_pmf_igtk_wipe(&s->bigtk);
+	s->bip_suite = 0;
 	s->keys_refreshed = false;
+	s->igtk_refreshed = false;
+	s->bigtk_refreshed = false;
 	s->state = RF_2A4M1_WNM_SLEEP_ACTIVE;
 	s->dialog_token = 0;
 	s->interval = 0;
@@ -551,14 +674,19 @@ void rf_2a4m1_wnm_sleep_ap_wipe(struct rf_2a4m1_wnm_sleep_ap *a)
 	 * GTK plus a raw IGTK (this side keeps the bare 16 octets, not a struct pmf_igtk, because
 	 * it never verifies anything with them). Both are erased when the BSS this responder served
 	 * goes away. */
-	rf_2a4m1_crypto_wipe(a->gtk.rf_2a4m1_key, WNM_GTK_LEN);
+	rf_2a4m1_crypto_wipe(a->gtk.rf_2a4m1_key, sizeof a->gtk.rf_2a4m1_key);
 	a->gtk.installed = false;
 	a->gtk.key_id = 0;
 	a->gtk.len = 0;
 	rf_2a4m1_crypto_wipe(a->gtk.rsc, WNM_GTK_RSC_LEN);
-	rf_2a4m1_crypto_wipe(a->igtk, RF_2A4M1_BIP_IGTK_LEN);
+	rf_2a4m1_crypto_wipe(a->igtk, sizeof a->igtk);
+	a->igtk_len = 0;
 	a->igtk_key_id = 0;
 	a->igtk_ipn = 0;
+	rf_2a4m1_crypto_wipe(a->bigtk, sizeof a->bigtk);
+	a->bigtk_len = 0;
+	a->bigtk_key_id = 0;
+	a->bigtk_ipn = 0;
 	a->sta_sleeping = false;
 }
 

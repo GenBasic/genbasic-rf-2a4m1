@@ -96,23 +96,25 @@ bool rf_2a4m1_ft_derive_pmk_r1(const uint8_t pmk_r0[RF_2A4M1_FT_PMK_R0_LEN],
 	return true;
 }
 
-bool rf_2a4m1_ft_derive_ptk(const uint8_t pmk_r1[RF_2A4M1_FT_PMK_R1_LEN],
-                   const uint8_t pmk_r1_name[RF_2A4M1_FT_KEY_NAME_LEN],
-                   const uint8_t snonce[RF_2A4M1_FT_NONCE_LEN], const uint8_t anonce[RF_2A4M1_FT_NONCE_LEN],
-                   const rf_2a4m1_mac_addr *bssid, const rf_2a4m1_mac_addr *sta_addr,
-                   uint8_t ptk[RF_2A4M1_FT_PTK_LEN], uint8_t ptk_name[RF_2A4M1_FT_KEY_NAME_LEN])
+bool rf_2a4m1_ft_derive_ptk_len(const uint8_t pmk_r1[RF_2A4M1_FT_PMK_R1_LEN],
+                       const uint8_t pmk_r1_name[RF_2A4M1_FT_KEY_NAME_LEN],
+                       const uint8_t snonce[RF_2A4M1_FT_NONCE_LEN], const uint8_t anonce[RF_2A4M1_FT_NONCE_LEN],
+                       const rf_2a4m1_mac_addr *bssid, const rf_2a4m1_mac_addr *sta_addr,
+                       uint8_t *ptk, size_t ptk_len, uint8_t ptk_name[RF_2A4M1_FT_KEY_NAME_LEN])
 {
 	if (!pmk_r1 || !pmk_r1_name || !snonce || !anonce || !bssid || !sta_addr ||
 	    !ptk || !ptk_name)
 		return false;
-	/* PTK = KDF-384(PMK-R1, "FT-PTK", SNonce || ANonce || BSSID || STA-ADDR) */
+	if (ptk_len != RF_2A4M1_FT_PTK_LEN && ptk_len != RF_2A4M1_FT_PTK256_LEN)
+		return false;
+	/* PTK = KDF-(384|512)(PMK-R1, "FT-PTK", SNonce || ANonce || BSSID || STA-ADDR) */
 	uint8_t ctx[RF_2A4M1_FT_NONCE_LEN + RF_2A4M1_FT_NONCE_LEN + RF_2A4M1_ETH_ALEN + RF_2A4M1_ETH_ALEN];
 	size_t p = 0;
 	memcpy(&ctx[p], snonce, RF_2A4M1_FT_NONCE_LEN);   p += RF_2A4M1_FT_NONCE_LEN;
 	memcpy(&ctx[p], anonce, RF_2A4M1_FT_NONCE_LEN);   p += RF_2A4M1_FT_NONCE_LEN;
 	memcpy(&ctx[p], bssid->a, RF_2A4M1_ETH_ALEN);     p += RF_2A4M1_ETH_ALEN;
 	memcpy(&ctx[p], sta_addr->a, RF_2A4M1_ETH_ALEN);  p += RF_2A4M1_ETH_ALEN;
-	rf_2a4m1_ieee80211_kdf_length(pmk_r1, RF_2A4M1_FT_PMK_R1_LEN, "FT-PTK", 6, ctx, p, ptk, RF_2A4M1_FT_PTK_LEN * 8);
+	rf_2a4m1_ieee80211_kdf_length(pmk_r1, RF_2A4M1_FT_PMK_R1_LEN, "FT-PTK", 6, ctx, p, ptk, ptk_len * 8);
 
 	/* PTKName = Truncate-128(SHA-256(PMKR1Name || "FT-PTKN" || SNonce || ANonce || BSSID || STA)) */
 	uint8_t nbuf[RF_2A4M1_FT_KEY_NAME_LEN + 7 + RF_2A4M1_FT_NONCE_LEN + RF_2A4M1_FT_NONCE_LEN + RF_2A4M1_ETH_ALEN + RF_2A4M1_ETH_ALEN];
@@ -215,7 +217,7 @@ bool rf_2a4m1_ft_fte_mic(const uint8_t kck[16], const rf_2a4m1_mac_addr *sta, co
 	 * and a caller that compared it anyway would be matching uninitialised stack (and zeroing
 	 * it instead would be worse -- an attacker who triggers this guard and sends an all-zero
 	 * FTE MIC would then compare equal and PASS). */
-	if (rsne_len > 257 || mde_len > 16 || fte_len > 255 || extra_len > RF_2A4M1_FT_FTE_MIC_EXTRA_MAX)
+	if (rsne_len > 257 || mde_len > 16 || fte_len > 257 || extra_len > RF_2A4M1_FT_FTE_MIC_EXTRA_MAX)
 		return false;
 	memcpy(&buf[p], sta->a, RF_2A4M1_ETH_ALEN);       p += RF_2A4M1_ETH_ALEN;
 	memcpy(&buf[p], ap->a,  RF_2A4M1_ETH_ALEN);       p += RF_2A4M1_ETH_ALEN;

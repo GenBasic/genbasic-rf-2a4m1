@@ -12,23 +12,35 @@
 #include "rf_2a4m1_core.h"
 
 /* file-scope constants + helper types */
-#define RF_2A4M1_BIP_MAX_BODY 512
+#define RF_2A4M1_BIP_MAX_BODY 2304
 #define RF_2A4M1_BIP_AAD_LEN  20
-#define RF_2A4M1_BIP_CMAC_MAX (RF_2A4M1_BIP_AAD_LEN + RF_2A4M1_BIP_MAX_BODY + RF_2A4M1_BIP_MMIE_LEN)
 #define RF_2A4M1_CCM_NONCE_LEN 13
 #define RF_2A4M1_CCM_M          8
 #define RF_2A4M1_CCM_L          2
+#define RF_2A4M1_CCM_AAD_MAX 30
 #define RF_2A4M1_CR_ENTROPY_LEN 32
 #define RF_2A4M1_CR_NONCE_LEN   16
+struct rf_2a4m1_cr_lock {
+#ifdef __KERNEL__
+	spinlock_t l;
+#else
+	volatile unsigned char l;
+#endif
+};
 typedef uint32_t rf_2a4m1_fe[8];
 struct rf_2a4m1_jac { rf_2a4m1_fe X, Y, Z; };
+#define RF_2A4M1_GCMP_AAD_MAX 30
+struct rf_2a4m1_gcm_cipher {
+	int nr;                                         
+	union {
+		struct rf_2a4m1_aes128_ctx c128;
+		struct rf_2a4m1_aes256_ctx c256;
+	} rf_2a4m1_u;
+};
 #define RF_2A4M1_SAE_HNP_MIN_ITER 40
 #define RF_2A4M1_SAE_COMMIT_TRIES 16
 
 /* file-local forward declarations */
-static bool rf_2a4m1_bip_compute_mic(const uint8_t *hdr, const uint8_t *body, size_t body_len,
-                            const uint8_t *mmie, const uint8_t igtk[RF_2A4M1_BIP_IGTK_LEN],
-                            uint8_t mic[RF_2A4M1_BIP_MIC_LEN]);
 static bool rf_2a4m1_block_cipher_df(const uint8_t *input, size_t input_len,
                             uint8_t *out, size_t out_len);
 static bool rf_2a4m1_build_seed(bool use_df, uint8_t seed[CTR_DRBG_SEEDLEN],
@@ -47,12 +59,37 @@ static bool rf_2a4m1_scalar_in_range(const uint8_t k[32]);
 static bool rf_2a4m1_store_point(uint8_t out[64], const struct rf_2a4m1_jac *P);
 static inline bool rf_2a4m1_ccmp_fc_has_a4(const uint8_t *hdr);
 static inline bool rf_2a4m1_ccmp_fc_is_qos_data(const uint8_t *hdr);
+static inline bool rf_2a4m1_fc_has_a4(const uint8_t *hdr);
+static inline bool rf_2a4m1_fc_is_qos_data(const uint8_t *hdr);
+static int rf_2a4m1_bip_gmac_verify_impl(const uint8_t *frame, size_t frame_len,
+                                const uint8_t *igtk, bool aes256,
+                                uint64_t *replay_ctr, uint16_t *key_id_out);
 static int rf_2a4m1_fe_sgn0(const rf_2a4m1_fe a);
+static int rf_2a4m1_gcm_decrypt_core(const struct rf_2a4m1_gcm_cipher *bc, const uint8_t iv[12],
+                            const uint8_t *aad, size_t aad_len,
+                            const uint8_t *ct, size_t ct_len,
+                            const uint8_t tag[16], uint8_t *pt);
+static int rf_2a4m1_gcmp_decap(const uint8_t *in, size_t in_len, size_t hdr_len,
+                      const uint8_t *tk, size_t tk_len, uint8_t *out, size_t out_cap,
+                      uint64_t *pn_out, struct rf_2a4m1_gcmp_replay *rp);
+static int rf_2a4m1_gcmp_decap_rx(const uint8_t *in, size_t in_len, size_t hdr_len,
+                         const uint8_t *tk, size_t tk_len, uint8_t *out, size_t out_cap,
+                         uint64_t *pn_out, struct rf_2a4m1_pn_replay *rp);
 static int rf_2a4m1_mac_lt(const rf_2a4m1_mac_addr *x, const rf_2a4m1_mac_addr *y);
 static int rf_2a4m1_nonce_lt(const uint8_t *x, const uint8_t *y);
 static int rf_2a4m1_u256_cmp(const uint32_t a[8], const uint32_t b[8]);
+static size_t rf_2a4m1_bip_gmac_protect_impl(uint8_t *out, size_t out_cap,
+                                    const uint8_t *hdr, const uint8_t *body, size_t body_len,
+                                    const uint8_t *igtk, bool aes256,
+                                    const uint8_t ipn[RF_2A4M1_BIP_IPN_LEN], uint16_t key_id);
 static size_t rf_2a4m1_build_aad_nonce(const uint8_t *hdr, size_t hdr_len, uint64_t pn,
-                              uint8_t aad[30], uint8_t nonce[RF_2A4M1_CCM_NONCE_LEN]);
+                              uint8_t aad[RF_2A4M1_CCM_AAD_MAX], uint8_t nonce[RF_2A4M1_CCM_NONCE_LEN]);
+static size_t rf_2a4m1_gcmp_build_aad_nonce(const uint8_t *hdr, size_t hdr_len, uint64_t pn,
+                                   uint8_t aad[RF_2A4M1_GCMP_AAD_MAX], uint8_t nonce[12]);
+static size_t rf_2a4m1_gcmp_encap(uint8_t *out, size_t out_cap,
+                         const uint8_t *hdr, size_t hdr_len,
+                         const uint8_t *payload, size_t payload_len,
+                         const uint8_t *tk, size_t tk_len, uint8_t key_id, uint64_t pn);
 static size_t rf_2a4m1_real_key_unwrap(uint8_t *out, size_t out_cap, const uint8_t *kek,
                               const uint8_t *in, size_t in_len);
 static size_t rf_2a4m1_real_key_wrap(uint8_t *out, size_t out_cap, const uint8_t *kek,
@@ -68,15 +105,32 @@ static uint8_t rf_2a4m1_inv_sbox(uint8_t y);
 static uint8_t rf_2a4m1_rotl8(uint8_t x, int n);
 static uint8_t rf_2a4m1_sbox(uint8_t x);
 static uint8_t rf_2a4m1_xtime(uint8_t x);
+static unsigned long rf_2a4m1_cr_lock(void);
 static void rf_2a4m1_add_round_key(uint8_t s[16], const uint32_t *rk);
+static void rf_2a4m1_aes256_ccm(const uint8_t rf_2a4m1_key[32], const uint8_t nonce[RF_2A4M1_CCM_NONCE_LEN],
+                       const uint8_t *adata, size_t adata_len,
+                       uint8_t *mdata, size_t mdata_len, bool encrypt,
+                       uint8_t mic[RF_2A4M1_CCMP256_MIC_LEN]);
 static void rf_2a4m1_aes_ccm(const uint8_t rf_2a4m1_key[16], const uint8_t nonce[RF_2A4M1_CCM_NONCE_LEN],
                     const uint8_t *adata, size_t adata_len,
                     uint8_t *mdata, size_t mdata_len, bool encrypt,
                     uint8_t mic[RF_2A4M1_CCM_M]);
+static void rf_2a4m1_aes_encrypt_rounds(const uint32_t *rk, int nr,
+                               const uint8_t in[16], uint8_t out[16]);
 static void rf_2a4m1_bcc(const struct rf_2a4m1_aes128_ctx *k, const uint8_t iv[CTR_DRBG_BLOCKLEN],
                 const uint8_t *s, size_t s_len, uint8_t out[CTR_DRBG_BLOCKLEN]);
 static void rf_2a4m1_be_to_fe(rf_2a4m1_fe r, const uint8_t b[32]);
 static void rf_2a4m1_bip_aad(const uint8_t *hdr, uint8_t aad[RF_2A4M1_BIP_AAD_LEN]);
+static void rf_2a4m1_bip_cmac256_compute_mic(const uint8_t *hdr, const uint8_t *body, size_t body_len,
+                                    const uint8_t *mmie, const uint8_t igtk[RF_2A4M1_BIP_IGTK256_LEN],
+                                    uint8_t mic[RF_2A4M1_BIP_GMAC_MIC_LEN]);
+static void rf_2a4m1_bip_compute_mic(const uint8_t *hdr, const uint8_t *body, size_t body_len,
+                            const uint8_t *mmie, const uint8_t igtk[RF_2A4M1_BIP_IGTK_LEN],
+                            uint8_t mic[RF_2A4M1_BIP_MIC_LEN]);
+static void rf_2a4m1_bip_gmac_compute_mic(const uint8_t *hdr, const uint8_t *body, size_t body_len,
+                                 const uint8_t *mmie, const uint8_t *igtk, bool aes256,
+                                 uint8_t mic[RF_2A4M1_BIP_GMAC_MIC_LEN]);
+static void rf_2a4m1_cr_unlock(unsigned long flags);
 static void rf_2a4m1_ctr_drbg_update(struct rf_2a4m1_ctr_drbg *d, const uint8_t provided[CTR_DRBG_SEEDLEN]);
 static void rf_2a4m1_fe_add(rf_2a4m1_fe r, const rf_2a4m1_fe a, const rf_2a4m1_fe b);
 static void rf_2a4m1_fe_cmov(rf_2a4m1_fe r, const rf_2a4m1_fe a, uint32_t flag);
@@ -94,6 +148,23 @@ static void rf_2a4m1_fe_sub(rf_2a4m1_fe r, const rf_2a4m1_fe a, const rf_2a4m1_f
 static void rf_2a4m1_fe_to_be(uint8_t b[32], const rf_2a4m1_fe a);
 static void rf_2a4m1_fe_to_mont(rf_2a4m1_fe r, const rf_2a4m1_fe a);
 static void rf_2a4m1_fe_zero(rf_2a4m1_fe r);
+static void rf_2a4m1_gcm_cipher_enc(const struct rf_2a4m1_gcm_cipher *bc,
+                           const uint8_t in[16], uint8_t out[16]);
+static void rf_2a4m1_gcm_cipher_init(struct rf_2a4m1_gcm_cipher *bc, const uint8_t *rf_2a4m1_key, size_t key_len);
+static void rf_2a4m1_gcm_encrypt_core(const struct rf_2a4m1_gcm_cipher *bc, const uint8_t iv[12],
+                             const uint8_t *aad, size_t aad_len,
+                             const uint8_t *pt, size_t pt_len,
+                             uint8_t *ct, uint8_t tag[16]);
+static void rf_2a4m1_gcm_gctr(const struct rf_2a4m1_gcm_cipher *bc, const uint8_t icb[16],
+                     const uint8_t *in, uint8_t *out, size_t len);
+static void rf_2a4m1_gcm_ghash(const uint8_t h[16],
+                      const uint8_t *aad, size_t aad_len,
+                      const uint8_t *ct, size_t ct_len, uint8_t out[16]);
+static void rf_2a4m1_gcm_j0(const uint8_t iv[12], uint8_t j0[16]);
+static void rf_2a4m1_gf_mult(uint8_t out[16], const uint8_t a[16], const uint8_t b[16]);
+static void rf_2a4m1_ghash_blocks(uint8_t y[16], const uint8_t h[16],
+                         const uint8_t *data, size_t len);
+static void rf_2a4m1_inc32(uint8_t ctr[16]);
 static void rf_2a4m1_inc_v(uint8_t v[CTR_DRBG_BLOCKLEN]);
 static void rf_2a4m1_jac_add(struct rf_2a4m1_jac *out, const struct rf_2a4m1_jac *a, const struct rf_2a4m1_jac *b);
 static void rf_2a4m1_jac_cmov(struct rf_2a4m1_jac *r, const struct rf_2a4m1_jac *a, uint32_t flag);
@@ -252,6 +323,68 @@ void rf_2a4m1_aes128_decrypt_block_soft(const struct rf_2a4m1_aes128_ctx *c,
 	memcpy(out, s, 16);
 }
 
+static void rf_2a4m1_aes_encrypt_rounds(const uint32_t *rk, int nr,
+                               const uint8_t in[16], uint8_t out[16])
+{
+	uint8_t s[16];
+	memcpy(s, in, 16);
+	rf_2a4m1_add_round_key(s, &rk[0]);
+	for (int round = 1; round <= nr; round++) {
+		/* SubBytes */
+		for (int i = 0; i < 16; i++)
+			s[i] = rf_2a4m1_sbox(s[i]);
+		/* ShiftRows */
+		uint8_t t[16];
+		for (int col = 0; col < 4; col++)
+			for (int r = 0; r < 4; r++)
+				t[4 * col + r] = s[4 * ((col + r) & 3) + r];
+		memcpy(s, t, 16);
+		/* MixColumns (skip on the last round) */
+		if (round != nr) {
+			for (int col = 0; col < 4; col++) {
+				uint8_t *p = &s[4 * col];
+				uint8_t a0 = p[0], a1 = p[1], a2 = p[2], a3 = p[3];
+				p[0] = (uint8_t)(rf_2a4m1_xtime(a0) ^ (rf_2a4m1_xtime(a1) ^ a1) ^ a2 ^ a3);
+				p[1] = (uint8_t)(a0 ^ rf_2a4m1_xtime(a1) ^ (rf_2a4m1_xtime(a2) ^ a2) ^ a3);
+				p[2] = (uint8_t)(a0 ^ a1 ^ rf_2a4m1_xtime(a2) ^ (rf_2a4m1_xtime(a3) ^ a3));
+				p[3] = (uint8_t)((rf_2a4m1_xtime(a0) ^ a0) ^ a1 ^ a2 ^ rf_2a4m1_xtime(a3));
+			}
+		}
+		rf_2a4m1_add_round_key(s, &rk[4 * round]);
+	}
+	memcpy(out, s, 16);
+}
+
+void rf_2a4m1_aes256_init(struct rf_2a4m1_aes256_ctx *c, const uint8_t rf_2a4m1_key[RF_2A4M1_AES256_KEY_LEN])
+{
+	for (int i = 0; i < 8; i++)
+		c->rk[i] = ((uint32_t)rf_2a4m1_key[4 * i] << 24) | ((uint32_t)rf_2a4m1_key[4 * i + 1] << 16) |
+		           ((uint32_t)rf_2a4m1_key[4 * i + 2] << 8) | (uint32_t)rf_2a4m1_key[4 * i + 3];
+	for (int i = 8; i < 60; i++) {
+		uint32_t t = c->rk[i - 1];
+		if (i % 8 == 0) {
+			t = (t << 8) | (t >> 24);          /* RotWord */
+			t = ((uint32_t)rf_2a4m1_sbox((t >> 24) & 0xff) << 24) |
+			    ((uint32_t)rf_2a4m1_sbox((t >> 16) & 0xff) << 16) |
+			    ((uint32_t)rf_2a4m1_sbox((t >> 8) & 0xff) << 8) |
+			    (uint32_t)rf_2a4m1_sbox(t & 0xff);      /* SubWord */
+			t ^= (uint32_t)RF_2A4M1_RCON[i / 8 - 1] << 24;
+		} else if (i % 8 == 4) {
+			t = ((uint32_t)rf_2a4m1_sbox((t >> 24) & 0xff) << 24) |
+			    ((uint32_t)rf_2a4m1_sbox((t >> 16) & 0xff) << 16) |
+			    ((uint32_t)rf_2a4m1_sbox((t >> 8) & 0xff) << 8) |
+			    (uint32_t)rf_2a4m1_sbox(t & 0xff);      /* extra SubWord (Nk=8, no RotWord/RCON) */
+		}
+		c->rk[i] = c->rk[i - 8] ^ t;
+	}
+}
+
+void rf_2a4m1_aes256_encrypt_block_soft(const struct rf_2a4m1_aes256_ctx *c,
+                          const uint8_t in[RF_2A4M1_AES_BLOCK_LEN], uint8_t out[RF_2A4M1_AES_BLOCK_LEN])
+{
+	rf_2a4m1_aes_encrypt_rounds(c->rk, 14, in, out);
+}
+
 void rf_2a4m1_aes128_encrypt_block(const struct rf_2a4m1_aes128_ctx *c,
                           const uint8_t in[RF_2A4M1_AES_BLOCK_LEN], uint8_t out[RF_2A4M1_AES_BLOCK_LEN])
 {
@@ -262,6 +395,12 @@ void rf_2a4m1_aes128_decrypt_block(const struct rf_2a4m1_aes128_ctx *c,
                           const uint8_t in[RF_2A4M1_AES_BLOCK_LEN], uint8_t out[RF_2A4M1_AES_BLOCK_LEN])
 {
 	rf_2a4m1_aes128_decrypt_block_soft(c, in, out);
+}
+
+void rf_2a4m1_aes256_encrypt_block(const struct rf_2a4m1_aes256_ctx *c,
+                          const uint8_t in[RF_2A4M1_AES_BLOCK_LEN], uint8_t out[RF_2A4M1_AES_BLOCK_LEN])
+{
+	rf_2a4m1_aes256_encrypt_block_soft(c, in, out);
 }
 
 static void rf_2a4m1_lshift1(const uint8_t *in, uint8_t *out)
@@ -277,8 +416,15 @@ static void rf_2a4m1_lshift1(const uint8_t *in, uint8_t *out)
 void rf_2a4m1_aes128_cmac(const uint8_t rf_2a4m1_key[RF_2A4M1_AES128_KEY_LEN],
                  const uint8_t *msg, size_t msg_len, uint8_t mac[RF_2A4M1_AES_BLOCK_LEN])
 {
+	rf_2a4m1_aes128_cmac_vec(rf_2a4m1_key, &msg, &msg_len, 1, mac);
+}
+
+void rf_2a4m1_aes128_cmac_vec(const uint8_t rf_2a4m1_key[RF_2A4M1_AES128_KEY_LEN], const uint8_t *const seg[],
+                     const size_t seg_len[], size_t nseg, uint8_t mac[RF_2A4M1_AES_BLOCK_LEN])
+{
 	struct rf_2a4m1_aes128_ctx c;
-	uint8_t l[16], k1[16], k2[16], x[16], y[16];
+	uint8_t l[16], k1[16], k2[16], x[16];
+	size_t fill = 0, left = 0;
 	rf_2a4m1_aes128_init(&c, rf_2a4m1_key);
 
 	memset(x, 0, 16);
@@ -290,40 +436,75 @@ void rf_2a4m1_aes128_cmac(const uint8_t rf_2a4m1_key[RF_2A4M1_AES128_KEY_LEN],
 	if (k1[0] & 0x80)
 		k2[15] ^= 0x87;
 
-	size_t n = (msg_len + 15) / 16;
-	bool complete;
-	if (n == 0) {
-		n = 1;
-		complete = false;
-	} else {
-		complete = (msg_len % 16) == 0;
-	}
+	for (size_t s = 0; s < nseg; s++)
+		left += seg_len[s];
 
-	uint8_t last[16];
-	size_t last_off = (n - 1) * 16;
-	if (complete) {
-		for (int i = 0; i < 16; i++)
-			last[i] = msg[last_off + i] ^ k1[i];
-	} else {
-		size_t rem = msg_len - last_off;
-		for (size_t i = 0; i < 16; i++) {
-			uint8_t m;
-			if (i < rem)      m = msg[last_off + i];
-			else if (i == rem) m = 0x80;
-			else               m = 0x00;
-			last[i] = m ^ k2[i];
+	/* x is the running block, xored in place. The last block (full or not) is held back: it
+	 * takes a subkey first. */
+	memset(x, 0, 16);
+	for (size_t s = 0; s < nseg; s++) {
+		for (size_t i = 0; i < seg_len[s]; i++) {
+			x[fill++] ^= seg[s][i];
+			left--;
+			if (fill == 16 && left) {
+				rf_2a4m1_aes128_encrypt_block(&c, x, l);
+				memcpy(x, l, 16);
+				fill = 0;
+			}
 		}
 	}
+	if (fill < 16)
+		x[fill] ^= 0x80;
+	for (int j = 0; j < 16; j++)
+		x[j] ^= fill == 16 ? k1[j] : k2[j];
+	rf_2a4m1_aes128_encrypt_block(&c, x, mac);
+	rf_2a4m1_crypto_wipe(&c, sizeof c);
+	rf_2a4m1_crypto_wipe(l, sizeof l);
+	rf_2a4m1_crypto_wipe(k1, sizeof k1);
+	rf_2a4m1_crypto_wipe(k2, sizeof k2);
+}
+
+void rf_2a4m1_aes256_cmac_vec(const uint8_t rf_2a4m1_key[RF_2A4M1_AES256_KEY_LEN], const uint8_t *const seg[],
+                     const size_t seg_len[], size_t nseg, uint8_t mac[RF_2A4M1_AES_BLOCK_LEN])
+{
+	struct rf_2a4m1_aes256_ctx c;
+	uint8_t l[16], k1[16], k2[16], x[16];
+	size_t fill = 0, left = 0;
+	rf_2a4m1_aes256_init(&c, rf_2a4m1_key);
 
 	memset(x, 0, 16);
-	for (size_t i = 0; i < n - 1; i++) {
-		for (int j = 0; j < 16; j++)
-			y[j] = x[j] ^ msg[i * 16 + j];
-		rf_2a4m1_aes128_encrypt_block(&c, y, x);
+	rf_2a4m1_aes256_encrypt_block(&c, x, l);
+	rf_2a4m1_lshift1(l, k1);
+	if (l[0] & 0x80)
+		k1[15] ^= 0x87;
+	rf_2a4m1_lshift1(k1, k2);
+	if (k1[0] & 0x80)
+		k2[15] ^= 0x87;
+
+	for (size_t s = 0; s < nseg; s++)
+		left += seg_len[s];
+
+	memset(x, 0, 16);
+	for (size_t s = 0; s < nseg; s++) {
+		for (size_t i = 0; i < seg_len[s]; i++) {
+			x[fill++] ^= seg[s][i];
+			left--;
+			if (fill == 16 && left) {
+				rf_2a4m1_aes256_encrypt_block(&c, x, l);
+				memcpy(x, l, 16);
+				fill = 0;
+			}
+		}
 	}
+	if (fill < 16)
+		x[fill] ^= 0x80;
 	for (int j = 0; j < 16; j++)
-		y[j] = x[j] ^ last[j];
-	rf_2a4m1_aes128_encrypt_block(&c, y, mac);
+		x[j] ^= fill == 16 ? k1[j] : k2[j];
+	rf_2a4m1_aes256_encrypt_block(&c, x, mac);
+	rf_2a4m1_crypto_wipe(&c, sizeof c);
+	rf_2a4m1_crypto_wipe(l, sizeof l);
+	rf_2a4m1_crypto_wipe(k1, sizeof k1);
+	rf_2a4m1_crypto_wipe(k2, sizeof k2);
 }
 
 static const uint8_t RF_2A4M1_KW_IV[8] = { 0xA6,0xA6,0xA6,0xA6,0xA6,0xA6,0xA6,0xA6 };
@@ -357,6 +538,7 @@ size_t rf_2a4m1_aes_key_wrap(const uint8_t kek[RF_2A4M1_AES128_KEY_LEN],
 		}
 	}
 	memcpy(out, a, 8);
+	rf_2a4m1_crypto_wipe(&c, sizeof c);
 	return in_len + 8;
 }
 
@@ -375,9 +557,9 @@ size_t rf_2a4m1_aes_key_unwrap(const uint8_t kek[RF_2A4M1_AES128_KEY_LEN],
 	memcpy(a, in, 8);
 	memcpy(out, in + 8, nblk * 8);         /* R[1..n] */
 
+	uint8_t blk[16], dec[16];
 	for (int j = 5; j >= 0; j--) {
 		for (size_t i = nblk; i >= 1; i--) {
-			uint8_t blk[16], dec[16];
 			uint64_t t = (uint64_t)nblk * (uint64_t)j + i;
 			memcpy(blk, a, 8);
 			for (int k = 0; k < 8; k++)
@@ -388,8 +570,13 @@ size_t rf_2a4m1_aes_key_unwrap(const uint8_t kek[RF_2A4M1_AES128_KEY_LEN],
 			memcpy(out + 8 * (i - 1), dec + 8, 8);
 		}
 	}
-	if (!rf_2a4m1_crypto_ct_eq(a, RF_2A4M1_KW_IV, 8))
+	rf_2a4m1_crypto_wipe(&c, sizeof c);
+	rf_2a4m1_crypto_wipe(blk, sizeof blk);
+	rf_2a4m1_crypto_wipe(dec, sizeof dec);          /* the last block is key material */
+	if (!rf_2a4m1_crypto_ct_eq(a, RF_2A4M1_KW_IV, 8)) {
+		rf_2a4m1_crypto_wipe(out, nblk * 8);
 		return 0;                          /* integrity check failed */
+	}
 	return nblk * 8;
 }
 
@@ -410,29 +597,25 @@ static void rf_2a4m1_bip_aad(const uint8_t *hdr, uint8_t aad[RF_2A4M1_BIP_AAD_LE
 	memcpy(&aad[14], hdr + 16, 6);        /* A3 */
 }
 
-static bool rf_2a4m1_bip_compute_mic(const uint8_t *hdr, const uint8_t *body, size_t body_len,
+static void rf_2a4m1_bip_compute_mic(const uint8_t *hdr, const uint8_t *body, size_t body_len,
                             const uint8_t *mmie, const uint8_t igtk[RF_2A4M1_BIP_IGTK_LEN],
                             uint8_t mic[RF_2A4M1_BIP_MIC_LEN])
 {
-	if (body_len > RF_2A4M1_BIP_MAX_BODY)
-		return false;
+	static const uint8_t rf_2a4m1_zero[8];
+	uint8_t aad[RF_2A4M1_BIP_AAD_LEN], full[RF_2A4M1_AES_BLOCK_LEN];
+	size_t ts = 0;                                       /* leading octets taken as zero */
 
-	uint8_t msg[RF_2A4M1_BIP_CMAC_MAX];
-	size_t o = 0;
-	rf_2a4m1_bip_aad(hdr, msg);                                    o += RF_2A4M1_BIP_AAD_LEN;
-	memcpy(&msg[o], body, body_len);                     o += body_len;
-	/* MMIE, MIC field zeroed: the EID|Len|KeyID|IPN (10 octets) are authenticated, */
-	memcpy(&msg[o], mmie, 2 + RF_2A4M1_BIP_KEYID_LEN + RF_2A4M1_BIP_IPN_LEN);
-	o += 2 + RF_2A4M1_BIP_KEYID_LEN + RF_2A4M1_BIP_IPN_LEN;
-	memset(&msg[o], 0, RF_2A4M1_BIP_MIC_LEN);                     o += RF_2A4M1_BIP_MIC_LEN;  /* the 8 MIC octets = 0 */
+	if ((hdr[0] & 0xfc) == 0x80)                         /* Beacon: the Timestamp */
+		ts = body_len < sizeof rf_2a4m1_zero ? body_len : sizeof rf_2a4m1_zero;
+	rf_2a4m1_bip_aad(hdr, aad);
 
-	uint8_t full[RF_2A4M1_AES_BLOCK_LEN];
-	rf_2a4m1_aes128_cmac(igtk, msg, o, full);                     /* AES-128-CMAC (RFC 4493) */
+	const uint8_t *const seg[] = { aad, rf_2a4m1_zero, body + ts, mmie, rf_2a4m1_zero };
+	const size_t len[] = { RF_2A4M1_BIP_AAD_LEN, ts, body_len - ts,
+	                       2 + RF_2A4M1_BIP_KEYID_LEN + RF_2A4M1_BIP_IPN_LEN, RF_2A4M1_BIP_MIC_LEN };
+
+	rf_2a4m1_aes128_cmac_vec(igtk, seg, len, 5, full);
 	memcpy(mic, full, RF_2A4M1_BIP_MIC_LEN);                      /* BIP-CMAC-128: truncate to 64 bits */
-
-	rf_2a4m1_crypto_wipe(msg, sizeof msg);
 	rf_2a4m1_crypto_wipe(full, sizeof full);
-	return true;
 }
 
 size_t rf_2a4m1_bip_mmie_protect(uint8_t *out, size_t out_cap,
@@ -457,8 +640,7 @@ size_t rf_2a4m1_bip_mmie_protect(uint8_t *out, size_t out_cap,
 	memset(&mmie[4 + RF_2A4M1_BIP_IPN_LEN], 0, RF_2A4M1_BIP_MIC_LEN);
 
 	uint8_t mic[RF_2A4M1_BIP_MIC_LEN];
-	if (!rf_2a4m1_bip_compute_mic(out, body, body_len, mmie, igtk, mic))
-		return 0;
+	rf_2a4m1_bip_compute_mic(out, body, body_len, mmie, igtk, mic);
 	memcpy(&mmie[4 + RF_2A4M1_BIP_IPN_LEN], mic, RF_2A4M1_BIP_MIC_LEN);
 	rf_2a4m1_crypto_wipe(mic, sizeof mic);
 	return total;
@@ -488,19 +670,18 @@ int rf_2a4m1_bip_mmie_verify(const uint8_t *frame, size_t frame_len,
 	 *    constant-time. A forged/corrupted frame stops here (BIP_ERR_MIC) and never
 	 *    touches the replay state. */
 	uint8_t mic[RF_2A4M1_BIP_MIC_LEN];
-	if (!rf_2a4m1_bip_compute_mic(hdr, body, body_len, mmie, igtk, mic))
-		return RF_2A4M1_BIP_ERR_MALFORMED;
+	rf_2a4m1_bip_compute_mic(hdr, body, body_len, mmie, igtk, mic);
 	bool ok = rf_2a4m1_crypto_ct_eq(mic, &mmie[4 + RF_2A4M1_BIP_IPN_LEN], RF_2A4M1_BIP_MIC_LEN);
 	rf_2a4m1_crypto_wipe(mic, sizeof mic);
 	if (!ok)
 		return RF_2A4M1_BIP_ERR_MIC;
 
-	/* 2) Replay: the IPN (48-bit big-endian, IPN[0] = MSB) must STRICTLY exceed the
+	/* 2) Replay: the IPN (48-bit little-endian, IPN[0] = LSB) must STRICTLY exceed the
 	 *    stored per-IGTK counter; a genuine but replayed frame (valid MIC, old IPN)
 	 *    is rejected here (BIP_ERR_REPLAY). On success, advance the counter. */
 	const uint8_t *ipn = &mmie[4];
 	uint64_t rx_ipn = 0;
-	for (int i = 0; i < RF_2A4M1_BIP_IPN_LEN; i++)
+	for (int i = RF_2A4M1_BIP_IPN_LEN - 1; i >= 0; i--)
 		rx_ipn = (rx_ipn << 8) | ipn[i];
 	if (replay_ctr) {
 		if (rx_ipn <= *replay_ctr)
@@ -508,6 +689,214 @@ int rf_2a4m1_bip_mmie_verify(const uint8_t *frame, size_t frame_len,
 		*replay_ctr = rx_ipn;
 	}
 	return RF_2A4M1_BIP_OK;
+}
+
+static void rf_2a4m1_bip_cmac256_compute_mic(const uint8_t *hdr, const uint8_t *body, size_t body_len,
+                                    const uint8_t *mmie, const uint8_t igtk[RF_2A4M1_BIP_IGTK256_LEN],
+                                    uint8_t mic[RF_2A4M1_BIP_GMAC_MIC_LEN])
+{
+	static const uint8_t rf_2a4m1_zero[16];
+	uint8_t aad[RF_2A4M1_BIP_AAD_LEN];
+	size_t ts = 0;
+
+	if ((hdr[0] & 0xfc) == 0x80)
+		ts = body_len < 8u ? body_len : 8u;
+	rf_2a4m1_bip_aad(hdr, aad);
+
+	const uint8_t *const seg[] = { aad, rf_2a4m1_zero, body + ts, mmie, rf_2a4m1_zero };
+	const size_t len[] = { RF_2A4M1_BIP_AAD_LEN, ts, body_len - ts,
+	                       2 + RF_2A4M1_BIP_KEYID_LEN + RF_2A4M1_BIP_IPN_LEN, RF_2A4M1_BIP_GMAC_MIC_LEN };
+
+	rf_2a4m1_aes256_cmac_vec(igtk, seg, len, 5, mic);
+}
+
+size_t rf_2a4m1_bip_cmac256_mmie_protect(uint8_t *out, size_t out_cap,
+                                const uint8_t *hdr, const uint8_t *body, size_t body_len,
+                                const uint8_t igtk[RF_2A4M1_BIP_IGTK256_LEN],
+                                const uint8_t ipn[RF_2A4M1_BIP_IPN_LEN], uint16_t key_id)
+{
+	size_t total = RF_2A4M1_BIP_MGMT_HDR_LEN + body_len + RF_2A4M1_BIP_GMAC_MMIE_LEN;
+	if (body_len > RF_2A4M1_BIP_MAX_BODY || total > out_cap)
+		return 0;
+
+	memcpy(out, hdr, RF_2A4M1_BIP_MGMT_HDR_LEN);
+	memcpy(out + RF_2A4M1_BIP_MGMT_HDR_LEN, body, body_len);
+
+	uint8_t *mmie = out + RF_2A4M1_BIP_MGMT_HDR_LEN + body_len;
+	mmie[0] = RF_2A4M1_BIP_MMIE_EID;
+	mmie[1] = RF_2A4M1_BIP_GMAC_MMIE_BODY; /* 24 */
+	mmie[2] = (uint8_t)(key_id & 0xff);
+	mmie[3] = (uint8_t)(key_id >> 8);
+	memcpy(&mmie[4], ipn, RF_2A4M1_BIP_IPN_LEN);
+	memset(&mmie[4 + RF_2A4M1_BIP_IPN_LEN], 0, RF_2A4M1_BIP_GMAC_MIC_LEN);
+
+	uint8_t mic[RF_2A4M1_BIP_GMAC_MIC_LEN];
+	rf_2a4m1_bip_cmac256_compute_mic(out, body, body_len, mmie, igtk, mic);
+	memcpy(&mmie[4 + RF_2A4M1_BIP_IPN_LEN], mic, RF_2A4M1_BIP_GMAC_MIC_LEN);
+	rf_2a4m1_crypto_wipe(mic, sizeof mic);
+	return total;
+}
+
+int rf_2a4m1_bip_cmac256_mmie_verify(const uint8_t *frame, size_t frame_len,
+                            const uint8_t igtk[RF_2A4M1_BIP_IGTK256_LEN],
+                            uint64_t *replay_ctr, uint16_t *key_id_out)
+{
+	if (frame_len < RF_2A4M1_BIP_MGMT_HDR_LEN + RF_2A4M1_BIP_GMAC_MMIE_LEN)
+		return RF_2A4M1_BIP_ERR_MALFORMED;
+	size_t body_len = frame_len - RF_2A4M1_BIP_MGMT_HDR_LEN - RF_2A4M1_BIP_GMAC_MMIE_LEN;
+	if (body_len > RF_2A4M1_BIP_MAX_BODY)
+		return RF_2A4M1_BIP_ERR_MALFORMED;
+
+	const uint8_t *hdr  = frame;
+	const uint8_t *body = frame + RF_2A4M1_BIP_MGMT_HDR_LEN;
+	const uint8_t *mmie = frame + RF_2A4M1_BIP_MGMT_HDR_LEN + body_len;
+
+	if (mmie[0] != RF_2A4M1_BIP_MMIE_EID || mmie[1] != RF_2A4M1_BIP_GMAC_MMIE_BODY)
+		return RF_2A4M1_BIP_ERR_MALFORMED;
+
+	if (key_id_out)
+		*key_id_out = (uint16_t)(mmie[2] | ((uint16_t)mmie[3] << 8));
+
+	uint8_t mic[RF_2A4M1_BIP_GMAC_MIC_LEN];
+	rf_2a4m1_bip_cmac256_compute_mic(hdr, body, body_len, mmie, igtk, mic);
+	bool ok = rf_2a4m1_crypto_ct_eq(mic, &mmie[4 + RF_2A4M1_BIP_IPN_LEN], RF_2A4M1_BIP_GMAC_MIC_LEN);
+	rf_2a4m1_crypto_wipe(mic, sizeof mic);
+	if (!ok)
+		return RF_2A4M1_BIP_ERR_MIC;
+
+	const uint8_t *ipn = &mmie[4];
+	uint64_t rx_ipn = 0;
+	for (int i = RF_2A4M1_BIP_IPN_LEN - 1; i >= 0; i--)
+		rx_ipn = (rx_ipn << 8) | ipn[i];
+	if (replay_ctr) {
+		if (rx_ipn <= *replay_ctr)
+			return RF_2A4M1_BIP_ERR_REPLAY;
+		*replay_ctr = rx_ipn;
+	}
+	return RF_2A4M1_BIP_OK;
+}
+
+static void rf_2a4m1_bip_gmac_compute_mic(const uint8_t *hdr, const uint8_t *body, size_t body_len,
+                                 const uint8_t *mmie, const uint8_t *igtk, bool aes256,
+                                 uint8_t mic[RF_2A4M1_BIP_GMAC_MIC_LEN])
+{
+	static const uint8_t rf_2a4m1_zero[16];
+	uint8_t aad[RF_2A4M1_BIP_AAD_LEN];
+	size_t ts = 0;
+
+	if ((hdr[0] & 0xfc) == 0x80) /* Beacon: Timestamp masked to 0 */
+		ts = body_len < 8u ? body_len : 8u;
+	rf_2a4m1_bip_aad(hdr, aad);
+
+	/* In pieces: a copy of the frame would put over 2 KiB on the caller's stack. */
+	const uint8_t *const seg[] = { aad, rf_2a4m1_zero, body + ts, mmie, rf_2a4m1_zero };
+	const size_t len[] = { RF_2A4M1_BIP_AAD_LEN, ts, body_len - ts,
+	                       2 + RF_2A4M1_BIP_KEYID_LEN + RF_2A4M1_BIP_IPN_LEN, RF_2A4M1_BIP_GMAC_MIC_LEN };
+
+	/* Nonce = A2 (6 B) || IPN[5..0] (6 B, big-endian) per IEEE 802.11-2020 §12.5.4.4.3 */
+	uint8_t nonce[12];
+	memcpy(nonce, hdr + 10, 6);
+	const uint8_t *ipn = mmie + 4;
+	for (int i = 0; i < 6; i++)
+		nonce[6 + i] = ipn[5 - i];
+
+	rf_2a4m1_gcm_gmac_vec(igtk, aes256 ? 32 : 16, nonce, seg, len, 5, mic);
+}
+
+static size_t rf_2a4m1_bip_gmac_protect_impl(uint8_t *out, size_t out_cap,
+                                    const uint8_t *hdr, const uint8_t *body, size_t body_len,
+                                    const uint8_t *igtk, bool aes256,
+                                    const uint8_t ipn[RF_2A4M1_BIP_IPN_LEN], uint16_t key_id)
+{
+	size_t total = RF_2A4M1_BIP_MGMT_HDR_LEN + body_len + RF_2A4M1_BIP_GMAC_MMIE_LEN;
+	if (body_len > RF_2A4M1_BIP_MAX_BODY || total > out_cap)
+		return 0;
+
+	memcpy(out, hdr, RF_2A4M1_BIP_MGMT_HDR_LEN);
+	memcpy(out + RF_2A4M1_BIP_MGMT_HDR_LEN, body, body_len);
+
+	uint8_t *mmie = out + RF_2A4M1_BIP_MGMT_HDR_LEN + body_len;
+	mmie[0] = RF_2A4M1_BIP_MMIE_EID;
+	mmie[1] = RF_2A4M1_BIP_GMAC_MMIE_BODY; /* 24 */
+	mmie[2] = (uint8_t)(key_id & 0xff);
+	mmie[3] = (uint8_t)(key_id >> 8);
+	memcpy(&mmie[4], ipn, RF_2A4M1_BIP_IPN_LEN);
+	memset(&mmie[4 + RF_2A4M1_BIP_IPN_LEN], 0, RF_2A4M1_BIP_GMAC_MIC_LEN);
+
+	uint8_t mic[RF_2A4M1_BIP_GMAC_MIC_LEN];
+	rf_2a4m1_bip_gmac_compute_mic(out, body, body_len, mmie, igtk, aes256, mic);
+	memcpy(&mmie[4 + RF_2A4M1_BIP_IPN_LEN], mic, RF_2A4M1_BIP_GMAC_MIC_LEN);
+	rf_2a4m1_crypto_wipe(mic, sizeof mic);
+	return total;
+}
+
+static int rf_2a4m1_bip_gmac_verify_impl(const uint8_t *frame, size_t frame_len,
+                                const uint8_t *igtk, bool aes256,
+                                uint64_t *replay_ctr, uint16_t *key_id_out)
+{
+	if (frame_len < RF_2A4M1_BIP_MGMT_HDR_LEN + RF_2A4M1_BIP_GMAC_MMIE_LEN)
+		return RF_2A4M1_BIP_ERR_MALFORMED;
+	size_t body_len = frame_len - RF_2A4M1_BIP_MGMT_HDR_LEN - RF_2A4M1_BIP_GMAC_MMIE_LEN;
+	if (body_len > RF_2A4M1_BIP_MAX_BODY)
+		return RF_2A4M1_BIP_ERR_MALFORMED;
+
+	const uint8_t *hdr  = frame;
+	const uint8_t *body = frame + RF_2A4M1_BIP_MGMT_HDR_LEN;
+	const uint8_t *mmie = frame + RF_2A4M1_BIP_MGMT_HDR_LEN + body_len;
+
+	if (mmie[0] != RF_2A4M1_BIP_MMIE_EID || mmie[1] != RF_2A4M1_BIP_GMAC_MMIE_BODY)
+		return RF_2A4M1_BIP_ERR_MALFORMED;
+
+	if (key_id_out)
+		*key_id_out = (uint16_t)(mmie[2] | ((uint16_t)mmie[3] << 8));
+
+	uint8_t mic[RF_2A4M1_BIP_GMAC_MIC_LEN];
+	rf_2a4m1_bip_gmac_compute_mic(hdr, body, body_len, mmie, igtk, aes256, mic);
+	bool ok = rf_2a4m1_crypto_ct_eq(mic, &mmie[4 + RF_2A4M1_BIP_IPN_LEN], RF_2A4M1_BIP_GMAC_MIC_LEN);
+	rf_2a4m1_crypto_wipe(mic, sizeof mic);
+	if (!ok)
+		return RF_2A4M1_BIP_ERR_MIC;
+
+	const uint8_t *ipn = &mmie[4];
+	uint64_t rx_ipn = 0;
+	for (int i = RF_2A4M1_BIP_IPN_LEN - 1; i >= 0; i--)
+		rx_ipn = (rx_ipn << 8) | ipn[i];
+	if (replay_ctr) {
+		if (rx_ipn <= *replay_ctr)
+			return RF_2A4M1_BIP_ERR_REPLAY;
+		*replay_ctr = rx_ipn;
+	}
+	return RF_2A4M1_BIP_OK;
+}
+
+size_t rf_2a4m1_bip_gmac128_mmie_protect(uint8_t *out, size_t out_cap,
+                                const uint8_t *hdr, const uint8_t *body, size_t body_len,
+                                const uint8_t igtk[RF_2A4M1_BIP_IGTK_LEN],
+                                const uint8_t ipn[RF_2A4M1_BIP_IPN_LEN], uint16_t key_id)
+{
+	return rf_2a4m1_bip_gmac_protect_impl(out, out_cap, hdr, body, body_len, igtk, false, ipn, key_id);
+}
+
+int rf_2a4m1_bip_gmac128_mmie_verify(const uint8_t *frame, size_t frame_len,
+                            const uint8_t igtk[RF_2A4M1_BIP_IGTK_LEN],
+                            uint64_t *replay_ctr, uint16_t *key_id_out)
+{
+	return rf_2a4m1_bip_gmac_verify_impl(frame, frame_len, igtk, false, replay_ctr, key_id_out);
+}
+
+size_t rf_2a4m1_bip_gmac256_mmie_protect(uint8_t *out, size_t out_cap,
+                                const uint8_t *hdr, const uint8_t *body, size_t body_len,
+                                const uint8_t igtk[RF_2A4M1_BIP_IGTK256_LEN],
+                                const uint8_t ipn[RF_2A4M1_BIP_IPN_LEN], uint16_t key_id)
+{
+	return rf_2a4m1_bip_gmac_protect_impl(out, out_cap, hdr, body, body_len, igtk, true, ipn, key_id);
+}
+
+int rf_2a4m1_bip_gmac256_mmie_verify(const uint8_t *frame, size_t frame_len,
+                            const uint8_t igtk[RF_2A4M1_BIP_IGTK256_LEN],
+                            uint64_t *replay_ctr, uint16_t *key_id_out)
+{
+	return rf_2a4m1_bip_gmac_verify_impl(frame, frame_len, igtk, true, replay_ctr, key_id_out);
 }
 
 static void rf_2a4m1_aes_ccm(const uint8_t rf_2a4m1_key[16], const uint8_t nonce[RF_2A4M1_CCM_NONCE_LEN],
@@ -597,7 +986,7 @@ static inline bool rf_2a4m1_ccmp_fc_has_a4(const uint8_t *hdr)
 }
 
 static size_t rf_2a4m1_build_aad_nonce(const uint8_t *hdr, size_t hdr_len, uint64_t pn,
-                              uint8_t aad[30], uint8_t nonce[RF_2A4M1_CCM_NONCE_LEN])
+                              uint8_t aad[RF_2A4M1_CCM_AAD_MAX], uint8_t nonce[RF_2A4M1_CCM_NONCE_LEN])
 {
 	const bool qos = rf_2a4m1_ccmp_fc_is_qos_data(hdr);
 	const bool a4  = rf_2a4m1_ccmp_fc_has_a4(hdr);
@@ -622,7 +1011,22 @@ static size_t rf_2a4m1_build_aad_nonce(const uint8_t *hdr, size_t hdr_len, uint6
 	/* AAD. */
 	size_t o = 0;
 	aad[o++] = mgmt ? hdr[0] : (uint8_t)(hdr[0] & 0x8f);   /* §12.5.3.3.3 FC[0]: subtype bits 4-6 masked for DATA only, KEPT for mgmt */
-	aad[o++] = (uint8_t)(hdr[1] & 0xc7);                   /* FC[1]: mask Retry/PwrMgt/MoreData */
+	/* FC[1]: mask Retry/PwrMgt/MoreData -- AND Order when the frame carries a QoS
+	 * Control. §12.5.3.3.3 masks the Order bit for QoS data, which is what
+	 * net/mac80211/wpa.c ccmp_gcmp_aad does (`mask_fc &= ~IEEE80211_FCTL_ORDER`
+	 * inside the ieee80211_is_data_qos() arm, and nowhere else). Leaving it in made
+	 * every QoS data frame the AP sent with Order=1 -- the A-MSDU / HT-Control path,
+	 * i.e. the long ones -- fail its own MIC: the 165-case sweep against an
+	 * independent AES-CCM mismatched 33/33 on both Order-carrying header variants
+	 * and 0/33 on the three that never set it (audit
+	 * Management and non-QoS data keep the bit: the spec masks Order only with a QC
+	 * present, and mac80211 masks it in that arm alone. */
+	{
+		uint8_t fc1 = (uint8_t)(hdr[1] & 0xc7);
+		if (qos)
+			fc1 &= (uint8_t)~0x80;
+		aad[o++] = fc1;
+	}
 	memcpy(&aad[o], hdr + 4, 6);  o += 6;                  /* A1 */
 	memcpy(&aad[o], hdr + 10, 6); o += 6;                  /* A2 */
 	memcpy(&aad[o], hdr + 16, 6); o += 6;                  /* A3 */
@@ -635,6 +1039,8 @@ static size_t rf_2a4m1_build_aad_nonce(const uint8_t *hdr, size_t hdr_len, uint6
 		aad[o++] = 0x00;
 	}
 	(void)hdr_len;
+	if (o > RF_2A4M1_CCM_AAD_MAX)
+		return 0;                     /* unreachable while the static assert above holds */
 	return o;
 }
 
@@ -663,8 +1069,10 @@ size_t rf_2a4m1_ccmp_encrypt(uint8_t *out, size_t out_cap,
 	ch[7] = (uint8_t)(pn >> 40);
 
 	/* the AAD/nonce come from the (protected) header. */
-	uint8_t aad[30], nonce[RF_2A4M1_CCM_NONCE_LEN];
+	uint8_t aad[RF_2A4M1_CCM_AAD_MAX], nonce[RF_2A4M1_CCM_NONCE_LEN];
 	size_t aad_len = rf_2a4m1_build_aad_nonce(out, hdr_len, pn, aad, nonce);
+	if (aad_len == 0)
+		return 0;                     /* fail-closed: never emit a frame over a refused AAD */
 
 	/* body = plaintext copied into place, then ciphered in-place; MIC appended. */
 	uint8_t *body = out + hdr_len + RF_2A4M1_CCMP_HDR_LEN;
@@ -697,8 +1105,10 @@ int rf_2a4m1_ccmp_decrypt(const uint8_t *in, size_t in_len, size_t hdr_len,
 	if (body_len > out_cap)
 		return -1;
 
-	uint8_t aad[30], nonce[RF_2A4M1_CCM_NONCE_LEN];
+	uint8_t aad[RF_2A4M1_CCM_AAD_MAX], nonce[RF_2A4M1_CCM_NONCE_LEN];
 	size_t aad_len = rf_2a4m1_build_aad_nonce(in, hdr_len, pn, aad, nonce);
+	if (aad_len == 0)
+		return -1;
 
 	/* decipher the ciphertext body into `out`, recompute the tag, compare. */
 	memcpy(out, in + hdr_len + RF_2A4M1_CCMP_HDR_LEN, body_len);
@@ -749,6 +1159,155 @@ int rf_2a4m1_ccmp_decrypt_rx(const uint8_t *in, size_t in_len, size_t hdr_len,
 	return r;                                  /* recovered body length */
 }
 
+static void rf_2a4m1_aes256_ccm(const uint8_t rf_2a4m1_key[32], const uint8_t nonce[RF_2A4M1_CCM_NONCE_LEN],
+                       const uint8_t *adata, size_t adata_len,
+                       uint8_t *mdata, size_t mdata_len, bool encrypt,
+                       uint8_t mic[RF_2A4M1_CCMP256_MIC_LEN])
+{
+	struct rf_2a4m1_aes256_ctx c;
+	uint8_t block[16], ctr[16], ctrpad[16];
+	const uint8_t nonce_len = RF_2A4M1_CCM_NONCE_LEN;
+	const uint8_t L = RF_2A4M1_CCM_L;
+
+	rf_2a4m1_aes256_init(&c, rf_2a4m1_key);
+
+	/* M' = (16 - 2) / 2 = 7 */
+	block[0] = (uint8_t)(((adata_len != 0) << 6) | (((RF_2A4M1_CCMP256_MIC_LEN - 2) >> 1) << 3) | (L - 1));
+	memcpy(&block[1], nonce, nonce_len);
+	{
+		size_t len = mdata_len;
+		for (int i = 15; i > nonce_len; i--) {
+			block[i] = (uint8_t)(len & 0xff);
+			len >>= 8;
+		}
+	}
+	rf_2a4m1_aes256_encrypt_block(&c, block, block);
+
+	uint8_t blen = 0;
+	if (adata_len > 0) {
+		block[blen++] ^= (uint8_t)(adata_len >> 8);
+		block[blen++] ^= (uint8_t)(adata_len & 0xff);
+		for (size_t i = 0; i < adata_len; i++) {
+			if (blen == 16) { rf_2a4m1_aes256_encrypt_block(&c, block, block); blen = 0; }
+			block[blen++] ^= adata[i];
+		}
+		if (blen != 0) { rf_2a4m1_aes256_encrypt_block(&c, block, block); blen = 0; }
+	}
+
+	ctr[0] = (uint8_t)(L - 1);
+	memcpy(&ctr[1], nonce, nonce_len);
+	memset(&ctr[nonce_len + 1], 0, (size_t)(16 - nonce_len - 1));
+	uint8_t ctrlen = 16;
+
+	for (size_t i = 0; i < mdata_len; i++) {
+		if (ctrlen == 16) {
+			for (int j = 15; j > nonce_len; j--)
+				if (++ctr[j]) break;
+			rf_2a4m1_aes256_encrypt_block(&c, ctr, ctrpad);
+			ctrlen = 0;
+		}
+		uint8_t pbyte;
+		if (encrypt) {
+			pbyte = mdata[i];
+			mdata[i] = (uint8_t)(pbyte ^ ctrpad[ctrlen++]);
+		} else {
+			pbyte = (uint8_t)(mdata[i] ^ ctrpad[ctrlen++]);
+			mdata[i] = pbyte;
+		}
+		if (blen == 16) { rf_2a4m1_aes256_encrypt_block(&c, block, block); blen = 0; }
+		block[blen++] ^= pbyte;
+	}
+	if (blen != 0)
+		rf_2a4m1_aes256_encrypt_block(&c, block, block);
+
+	memset(&ctr[nonce_len + 1], 0, (size_t)(16 - nonce_len - 1));
+	rf_2a4m1_aes256_encrypt_block(&c, ctr, ctrpad);
+	for (uint8_t i = 0; i < RF_2A4M1_CCMP256_MIC_LEN; i++)
+		mic[i] = (uint8_t)(block[i] ^ ctrpad[i]);
+
+	rf_2a4m1_crypto_wipe(block, sizeof block);
+	rf_2a4m1_crypto_wipe(ctrpad, sizeof ctrpad);
+	rf_2a4m1_crypto_wipe(&c, sizeof c);
+}
+
+size_t rf_2a4m1_ccmp256_encrypt(uint8_t *out, size_t out_cap,
+                       const uint8_t *hdr, size_t hdr_len,
+                       const uint8_t *payload, size_t payload_len,
+                       const uint8_t tk[32], uint8_t key_id, uint64_t pn)
+{
+	size_t total = hdr_len + RF_2A4M1_CCMP_HDR_LEN + payload_len + RF_2A4M1_CCMP256_MIC_LEN;
+	if (total > out_cap || hdr_len < 24)
+		return 0;
+
+	memcpy(out, hdr, hdr_len);
+	out[1] |= 0x40;
+
+	uint8_t *ch = out + hdr_len;
+	ch[0] = (uint8_t)(pn);
+	ch[1] = (uint8_t)(pn >> 8);
+	ch[2] = 0x00;
+	ch[3] = (uint8_t)(0x20 | ((key_id & 0x3) << 6));
+	ch[4] = (uint8_t)(pn >> 16);
+	ch[5] = (uint8_t)(pn >> 24);
+	ch[6] = (uint8_t)(pn >> 32);
+	ch[7] = (uint8_t)(pn >> 40);
+
+	uint8_t aad[RF_2A4M1_CCM_AAD_MAX], nonce[RF_2A4M1_CCM_NONCE_LEN];
+	size_t aad_len = rf_2a4m1_build_aad_nonce(out, hdr_len, pn, aad, nonce);
+	if (aad_len == 0)
+		return 0;
+
+	uint8_t *body = out + hdr_len + RF_2A4M1_CCMP_HDR_LEN;
+	memcpy(body, payload, payload_len);
+	uint8_t mic[RF_2A4M1_CCMP256_MIC_LEN];
+	rf_2a4m1_aes256_ccm(tk, nonce, aad, aad_len, body, payload_len, true, mic);
+	memcpy(body + payload_len, mic, RF_2A4M1_CCMP256_MIC_LEN);
+
+	rf_2a4m1_crypto_wipe(aad, sizeof aad);
+	rf_2a4m1_crypto_wipe(nonce, sizeof nonce);
+	rf_2a4m1_crypto_wipe(mic, sizeof mic);
+	return total;
+}
+
+int rf_2a4m1_ccmp256_decrypt(const uint8_t *in, size_t in_len, size_t hdr_len,
+                    const uint8_t tk[32], uint8_t *out, size_t out_cap, uint64_t *pn_out)
+{
+	if (hdr_len < 24 || in_len < hdr_len + RF_2A4M1_CCMP_HDR_LEN + RF_2A4M1_CCMP256_MIC_LEN)
+		return -1;
+	const uint8_t *ch = in + hdr_len;
+	if (!(ch[3] & 0x20))
+		return -1;
+
+	uint64_t pn = (uint64_t)ch[0] | ((uint64_t)ch[1] << 8) |
+	              ((uint64_t)ch[4] << 16) | ((uint64_t)ch[5] << 24) |
+	              ((uint64_t)ch[6] << 32) | ((uint64_t)ch[7] << 40);
+	if (pn_out) *pn_out = pn;
+
+	size_t body_len = in_len - hdr_len - RF_2A4M1_CCMP_HDR_LEN - RF_2A4M1_CCMP256_MIC_LEN;
+	if (body_len > out_cap)
+		return -1;
+
+	uint8_t aad[RF_2A4M1_CCM_AAD_MAX], nonce[RF_2A4M1_CCM_NONCE_LEN];
+	size_t aad_len = rf_2a4m1_build_aad_nonce(in, hdr_len, pn, aad, nonce);
+	if (aad_len == 0)
+		return -1;
+
+	memcpy(out, in + hdr_len + RF_2A4M1_CCMP_HDR_LEN, body_len);
+	uint8_t mic[RF_2A4M1_CCMP256_MIC_LEN];
+	rf_2a4m1_aes256_ccm(tk, nonce, aad, aad_len, out, body_len, false, mic);
+	const uint8_t *rx_mic = in + hdr_len + RF_2A4M1_CCMP_HDR_LEN + body_len;
+	bool ok = rf_2a4m1_crypto_ct_eq(mic, rx_mic, RF_2A4M1_CCMP256_MIC_LEN);
+
+	rf_2a4m1_crypto_wipe(aad, sizeof aad);
+	rf_2a4m1_crypto_wipe(nonce, sizeof nonce);
+	rf_2a4m1_crypto_wipe(mic, sizeof mic);
+	if (!ok) {
+		rf_2a4m1_crypto_wipe(out, body_len);
+		return -1;
+	}
+	return (int)body_len;
+}
+
 __attribute__((weak))
 size_t rf_2a4m1_crypto_platform_entropy(uint8_t *buf, size_t len)
 {
@@ -760,6 +1319,40 @@ size_t rf_2a4m1_crypto_platform_entropy(uint8_t *buf, size_t len)
 static struct rf_2a4m1_ctr_drbg rf_2a4m1_g_drbg;
 
 static bool rf_2a4m1_g_ready;
+
+static struct rf_2a4m1_cr_lock rf_2a4m1_g_drbg_lock = {
+#ifdef __KERNEL__
+	.l = __SPIN_LOCK_UNLOCKED(rf_2a4m1_g_drbg_lock.l)
+#else
+	.l = 0
+#endif
+};
+
+static unsigned long rf_2a4m1_cr_lock(void)
+{
+	unsigned long flags = 0;
+#ifdef __KERNEL__
+	spin_lock_irqsave(&rf_2a4m1_g_drbg_lock.l, flags);
+#elif defined(__STDC_HOSTED__) && __STDC_HOSTED__ && (defined(__GNUC__) || defined(__clang__))
+	while (__atomic_test_and_set(&rf_2a4m1_g_drbg_lock.l, __ATOMIC_ACQUIRE)) {
+	}
+#else
+	(void)rf_2a4m1_g_drbg_lock.l;   /* bare metal: one thread, nothing to lock */
+#endif
+	return flags;
+}
+
+static void rf_2a4m1_cr_unlock(unsigned long flags)
+{
+#ifdef __KERNEL__
+	spin_unlock_irqrestore(&rf_2a4m1_g_drbg_lock.l, flags);
+#elif defined(__STDC_HOSTED__) && __STDC_HOSTED__ && (defined(__GNUC__) || defined(__clang__))
+	(void)flags;
+	__atomic_clear(&rf_2a4m1_g_drbg_lock.l, __ATOMIC_RELEASE);
+#else
+	(void)flags;
+#endif
+}
 
 static bool rf_2a4m1_draw_seed(uint8_t entropy[RF_2A4M1_CR_ENTROPY_LEN], uint8_t nonce[RF_2A4M1_CR_NONCE_LEN])
 {
@@ -811,26 +1404,32 @@ static bool rf_2a4m1_reseed_now(void)
 
 bool rf_2a4m1_crypto_random_bytes(uint8_t *out, size_t len)
 {
+	unsigned long flags;
 	int r;
+	bool ok = false;
 
+	flags = rf_2a4m1_cr_lock();
 	if (!rf_2a4m1_ensure_ready()) {
 		memset(out, 0, len);   /* fail closed — never predictable output */
-		return false;
+		goto out_unlock;
 	}
 
 	r = rf_2a4m1_ctr_drbg_generate(&rf_2a4m1_g_drbg, out, len, NULL, 0);
 	if (r == 0) {                    /* reseed interval exhausted */
 		if (!rf_2a4m1_reseed_now()) {
 			memset(out, 0, len);
-			return false;
+			goto out_unlock;
 		}
 		r = rf_2a4m1_ctr_drbg_generate(&rf_2a4m1_g_drbg, out, len, NULL, 0);
 	}
 	if (r != 1) {
 		memset(out, 0, len);
-		return false;
+		goto out_unlock;
 	}
-	return true;
+	ok = true;
+out_unlock:
+	rf_2a4m1_cr_unlock(flags);
+	return ok;
 }
 
 bool rf_2a4m1_crypto_entropy_ok(void)
@@ -1510,10 +2109,10 @@ bool rf_2a4m1_p256_point_valid(const uint8_t pt[64])
 
 void rf_2a4m1_p256_point_negate(const uint8_t in[64], uint8_t out[64])
 {
-	rf_2a4m1_fe y, zero, ny;
+	rf_2a4m1_fe y, rf_2a4m1_zero, ny;
 	rf_2a4m1_be_to_fe(y, in + 32);
-	rf_2a4m1_fe_zero(zero);
-	rf_2a4m1_fe_sub(ny, zero, y);              /* (p - y) mod p ; 0 -> 0 */
+	rf_2a4m1_fe_zero(rf_2a4m1_zero);
+	rf_2a4m1_fe_sub(ny, rf_2a4m1_zero, y);              /* (p - y) mod p ; 0 -> 0 */
 	memcpy(out, in, 32);
 	rf_2a4m1_fe_to_be(out + 32, ny);
 }
@@ -1577,16 +2176,16 @@ void rf_2a4m1_p256_scalar_add_n(const uint8_t a[32], const uint8_t b[32], uint8_
 
 bool rf_2a4m1_p256_sswu(const uint8_t u_be[32], uint8_t out[64])
 {
-	rf_2a4m1_fe rf_2a4m1_u, um, A, Z, zero, three, ten;
+	rf_2a4m1_fe rf_2a4m1_u, um, A, Z, rf_2a4m1_zero, three, ten;
 	rf_2a4m1_be_to_fe(rf_2a4m1_u, u_be);
 	if (rf_2a4m1_u256_cmp(rf_2a4m1_u, RF_2A4M1_P256_P) >= 0)
 		return false;
 	rf_2a4m1_fe_to_mont(um, rf_2a4m1_u);
-	rf_2a4m1_fe_zero(zero);
+	rf_2a4m1_fe_zero(rf_2a4m1_zero);
 	rf_2a4m1_fe_add(three, RF_2A4M1_MONT_ONE, RF_2A4M1_MONT_ONE); rf_2a4m1_fe_add(three, three, RF_2A4M1_MONT_ONE);   /* 3 */
-	rf_2a4m1_fe_sub(A, zero, three);                                              /* A = -3 */
+	rf_2a4m1_fe_sub(A, rf_2a4m1_zero, three);                                              /* A = -3 */
 	rf_2a4m1_fe_add(ten, three, three); rf_2a4m1_fe_add(ten, ten, three); rf_2a4m1_fe_add(ten, ten, RF_2A4M1_MONT_ONE); /* 10 */
-	rf_2a4m1_fe_sub(Z, zero, ten);                                               /* Z = -10 */
+	rf_2a4m1_fe_sub(Z, rf_2a4m1_zero, ten);                                               /* Z = -10 */
 
 	rf_2a4m1_fe u2, u4, Zu2, Z2u4, denom, tv1;
 	rf_2a4m1_fe_sqr(u2, um);
@@ -1604,7 +2203,7 @@ bool rf_2a4m1_p256_sswu(const uint8_t u_be[32], uint8_t out[64])
 		rf_2a4m1_fe_mul(x1, RF_2A4M1_MONT_B, iza);
 	} else {
 		rf_2a4m1_fe negB, iA, nBiA, onep;
-		rf_2a4m1_fe_sub(negB, zero, RF_2A4M1_MONT_B);
+		rf_2a4m1_fe_sub(negB, rf_2a4m1_zero, RF_2A4M1_MONT_B);
 		rf_2a4m1_fe_inv(iA, A);
 		rf_2a4m1_fe_mul(nBiA, negB, iA);         /* -B/A */
 		rf_2a4m1_fe_add(onep, RF_2A4M1_MONT_ONE, tv1);    /* 1 + tv1 */
@@ -1639,7 +2238,7 @@ bool rf_2a4m1_p256_sswu(const uint8_t u_be[32], uint8_t out[64])
 	rf_2a4m1_fe_sqrt(y, gx);
 
 	rf_2a4m1_fe ny;
-	rf_2a4m1_fe_sub(ny, zero, y);                    /* always computed */
+	rf_2a4m1_fe_sub(ny, rf_2a4m1_zero, y);                    /* always computed */
 	uint32_t neg = ((int)(rf_2a4m1_u[0] & 1u) != rf_2a4m1_fe_sgn0(y)) ? 1u : 0u;   /* sgn0(u): NORMAL-domain u LSB */
 	rf_2a4m1_fe_cmov(y, ny, neg);
 	rf_2a4m1_fe xn, yn;
@@ -1665,9 +2264,9 @@ bool rf_2a4m1_p256_point_from_x(const uint8_t x_be[32], uint8_t out[64])
 		return false;
 	rf_2a4m1_fe_sqrt(y, rhs);
 	if (rf_2a4m1_fe_sgn0(y) != 0) {                                    /* select the even root */
-		rf_2a4m1_fe zero, ny;
-		rf_2a4m1_fe_zero(zero);
-		rf_2a4m1_fe_sub(ny, zero, y);
+		rf_2a4m1_fe rf_2a4m1_zero, ny;
+		rf_2a4m1_fe_zero(rf_2a4m1_zero);
+		rf_2a4m1_fe_sub(ny, rf_2a4m1_zero, y);
 		rf_2a4m1_fe_set(y, ny);
 	}
 	rf_2a4m1_fe xn, yn;
@@ -1710,6 +2309,463 @@ bool rf_2a4m1_p256_reduce_mod_p(const uint8_t *in, size_t in_len, uint8_t out[32
 	rf_2a4m1_fe_add(res, hiR, red);
 	rf_2a4m1_fe_to_be(out, res);
 	return true;
+}
+
+static void rf_2a4m1_gf_mult(uint8_t out[16], const uint8_t a[16], const uint8_t b[16])
+{
+	uint8_t z[16], v[16];
+	memset(z, 0, 16);
+	memcpy(v, b, 16);
+	/* BRANCHLESS. Both conditionals here used to be real branches on secret-derived data: the bit
+	 * test selects on `a`, and the reduction tests the bit falling out of `v` -- and `v` starts as
+	 * `b`, which at every ghash_blocks() call site is the hash subkey H. A branch on H's bits is a
+	 * timing signal on the MANDATORY cipher for WPA3 6 GHz. Both are now mask-selects: the mask is
+	 * 0x00 or 0xff and the same work happens either way. */
+	for (int i = 0; i < 128; i++) {
+		/* bit i of a, MSB-first within each octet -> 0x00 / 0xff */
+		uint8_t abit = (uint8_t)((a[i >> 3] >> (7 - (i & 7))) & 1);
+		uint8_t amask = (uint8_t)(0u - (unsigned)abit);
+		for (int j = 0; j < 16; j++)
+			z[j] ^= (uint8_t)(v[j] & amask);
+		/* v >>= 1 across the 128-bit big-endian value, reduce if the LSB fell off.
+		 * `lsb` is captured BEFORE the shift, as it always was. */
+		uint8_t lsb   = (uint8_t)(v[15] & 1);
+		uint8_t lmask = (uint8_t)(0u - (unsigned)lsb);
+		for (int j = 15; j > 0; j--)
+			v[j] = (uint8_t)((v[j] >> 1) | (v[j - 1] << 7));
+		v[0] >>= 1;
+		v[0] ^= (uint8_t)(0xe1u & lmask);
+	}
+	memcpy(out, z, 16);
+}
+
+static void rf_2a4m1_ghash_blocks(uint8_t y[16], const uint8_t h[16],
+                         const uint8_t *data, size_t len)
+{
+	size_t full = len / 16;
+	for (size_t b = 0; b < full; b++) {
+		for (int j = 0; j < 16; j++)
+			y[j] ^= data[b * 16 + j];
+		rf_2a4m1_gf_mult(y, y, h);
+	}
+	size_t rem = len - full * 16;
+	if (rem) {
+		for (size_t j = 0; j < rem; j++)
+			y[j] ^= data[full * 16 + j];
+		rf_2a4m1_gf_mult(y, y, h);
+	}
+}
+
+static void rf_2a4m1_gcm_ghash(const uint8_t h[16],
+                      const uint8_t *aad, size_t aad_len,
+                      const uint8_t *ct, size_t ct_len, uint8_t out[16])
+{
+	uint8_t y[16];
+	memset(y, 0, 16);
+	rf_2a4m1_ghash_blocks(y, h, aad, aad_len);
+	rf_2a4m1_ghash_blocks(y, h, ct, ct_len);
+
+	uint8_t lb[16];
+	uint64_t abits = (uint64_t)aad_len * 8, cbits = (uint64_t)ct_len * 8;
+	for (int i = 0; i < 8; i++) lb[i]     = (uint8_t)(abits >> (56 - 8 * i));
+	for (int i = 0; i < 8; i++) lb[8 + i] = (uint8_t)(cbits >> (56 - 8 * i));
+	for (int j = 0; j < 16; j++)
+		y[j] ^= lb[j];
+	rf_2a4m1_gf_mult(y, y, h);
+	memcpy(out, y, 16);
+}
+
+static void rf_2a4m1_inc32(uint8_t ctr[16])
+{
+	for (int i = 15; i >= 12; i--)
+		if (++ctr[i])
+			break;
+}
+
+static void rf_2a4m1_gcm_cipher_init(struct rf_2a4m1_gcm_cipher *bc, const uint8_t *rf_2a4m1_key, size_t key_len)
+{
+	if (key_len == 32) { bc->nr = 14; rf_2a4m1_aes256_init(&bc->rf_2a4m1_u.c256, rf_2a4m1_key); }
+	else               { bc->nr = 10; rf_2a4m1_aes128_init(&bc->rf_2a4m1_u.c128, rf_2a4m1_key); }
+}
+
+static void rf_2a4m1_gcm_cipher_enc(const struct rf_2a4m1_gcm_cipher *bc,
+                           const uint8_t in[16], uint8_t out[16])
+{
+	if (bc->nr == 14) rf_2a4m1_aes256_encrypt_block(&bc->rf_2a4m1_u.c256, in, out);
+	else              rf_2a4m1_aes128_encrypt_block(&bc->rf_2a4m1_u.c128, in, out);
+}
+
+static void rf_2a4m1_gcm_gctr(const struct rf_2a4m1_gcm_cipher *bc, const uint8_t icb[16],
+                     const uint8_t *in, uint8_t *out, size_t len)
+{
+	uint8_t ctr[16], ks[16];
+	memcpy(ctr, icb, 16);
+	for (size_t off = 0; off < len; off += 16) {
+		rf_2a4m1_gcm_cipher_enc(bc, ctr, ks);
+		size_t n = len - off < 16 ? len - off : 16;
+		for (size_t j = 0; j < n; j++)
+			out[off + j] = (uint8_t)(in[off + j] ^ ks[j]);
+		rf_2a4m1_inc32(ctr);
+	}
+	rf_2a4m1_crypto_wipe(ks, sizeof ks);
+}
+
+static void rf_2a4m1_gcm_j0(const uint8_t iv[12], uint8_t j0[16])
+{
+	memcpy(j0, iv, 12);
+	j0[12] = 0; j0[13] = 0; j0[14] = 0; j0[15] = 1;
+}
+
+static void rf_2a4m1_gcm_encrypt_core(const struct rf_2a4m1_gcm_cipher *bc, const uint8_t iv[12],
+                             const uint8_t *aad, size_t aad_len,
+                             const uint8_t *pt, size_t pt_len,
+                             uint8_t *ct, uint8_t tag[16])
+{
+	uint8_t h[16], j0[16], icb[16], s[16], ekj0[16];
+
+	memset(h, 0, 16);
+	rf_2a4m1_gcm_cipher_enc(bc, h, h);                  /* H = E_K(0^128) */
+	rf_2a4m1_gcm_j0(iv, j0);
+
+	memcpy(icb, j0, 16);
+	rf_2a4m1_inc32(icb);
+	rf_2a4m1_gcm_gctr(bc, icb, pt, ct, pt_len);         /* C = GCTR(inc32(J0), P) */
+
+	rf_2a4m1_gcm_ghash(h, aad, aad_len, ct, pt_len, s);
+	rf_2a4m1_gcm_cipher_enc(bc, j0, ekj0);
+	for (int i = 0; i < 16; i++)
+		tag[i] = (uint8_t)(s[i] ^ ekj0[i]);    /* T = S ⊕ E_K(J0) */
+
+	rf_2a4m1_crypto_wipe(h, sizeof h);
+	rf_2a4m1_crypto_wipe(s, sizeof s);
+	rf_2a4m1_crypto_wipe(ekj0, sizeof ekj0);
+}
+
+static int rf_2a4m1_gcm_decrypt_core(const struct rf_2a4m1_gcm_cipher *bc, const uint8_t iv[12],
+                            const uint8_t *aad, size_t aad_len,
+                            const uint8_t *ct, size_t ct_len,
+                            const uint8_t tag[16], uint8_t *pt)
+{
+	uint8_t h[16], j0[16], icb[16], s[16], ekj0[16], t[16];
+
+	memset(h, 0, 16);
+	rf_2a4m1_gcm_cipher_enc(bc, h, h);
+	rf_2a4m1_gcm_j0(iv, j0);
+
+	rf_2a4m1_gcm_ghash(h, aad, aad_len, ct, ct_len, s);
+	rf_2a4m1_gcm_cipher_enc(bc, j0, ekj0);
+	for (int i = 0; i < 16; i++)
+		t[i] = (uint8_t)(s[i] ^ ekj0[i]);
+
+	bool ok = rf_2a4m1_crypto_ct_eq(t, tag, 16);
+	if (ok) {                                  /* release plaintext ONLY on a good tag */
+		memcpy(icb, j0, 16);
+		rf_2a4m1_inc32(icb);
+		rf_2a4m1_gcm_gctr(bc, icb, ct, pt, ct_len);
+	}
+
+	rf_2a4m1_crypto_wipe(h, sizeof h);
+	rf_2a4m1_crypto_wipe(s, sizeof s);
+	rf_2a4m1_crypto_wipe(ekj0, sizeof ekj0);
+	rf_2a4m1_crypto_wipe(t, sizeof t);
+	return ok ? 0 : -1;
+}
+
+void rf_2a4m1_gcm_encrypt(const uint8_t rf_2a4m1_key[16], const uint8_t iv[12],
+                 const uint8_t *aad, size_t aad_len,
+                 const uint8_t *pt, size_t pt_len,
+                 uint8_t *ct, uint8_t tag[16])
+{
+	struct rf_2a4m1_gcm_cipher bc;
+	rf_2a4m1_gcm_cipher_init(&bc, rf_2a4m1_key, 16);
+	rf_2a4m1_gcm_encrypt_core(&bc, iv, aad, aad_len, pt, pt_len, ct, tag);
+	rf_2a4m1_crypto_wipe(&bc, sizeof bc);
+}
+
+int rf_2a4m1_gcm_decrypt(const uint8_t rf_2a4m1_key[16], const uint8_t iv[12],
+                const uint8_t *aad, size_t aad_len,
+                const uint8_t *ct, size_t ct_len,
+                const uint8_t tag[16], uint8_t *pt)
+{
+	struct rf_2a4m1_gcm_cipher bc;
+	rf_2a4m1_gcm_cipher_init(&bc, rf_2a4m1_key, 16);
+	int r = rf_2a4m1_gcm_decrypt_core(&bc, iv, aad, aad_len, ct, ct_len, tag, pt);
+	rf_2a4m1_crypto_wipe(&bc, sizeof bc);
+	return r;
+}
+
+void rf_2a4m1_gcm256_encrypt(const uint8_t rf_2a4m1_key[32], const uint8_t iv[12],
+                    const uint8_t *aad, size_t aad_len,
+                    const uint8_t *pt, size_t pt_len,
+                    uint8_t *ct, uint8_t tag[16])
+{
+	struct rf_2a4m1_gcm_cipher bc;
+	rf_2a4m1_gcm_cipher_init(&bc, rf_2a4m1_key, 32);
+	rf_2a4m1_gcm_encrypt_core(&bc, iv, aad, aad_len, pt, pt_len, ct, tag);
+	rf_2a4m1_crypto_wipe(&bc, sizeof bc);
+}
+
+int rf_2a4m1_gcm256_decrypt(const uint8_t rf_2a4m1_key[32], const uint8_t iv[12],
+                   const uint8_t *aad, size_t aad_len,
+                   const uint8_t *ct, size_t ct_len,
+                   const uint8_t tag[16], uint8_t *pt)
+{
+	struct rf_2a4m1_gcm_cipher bc;
+	rf_2a4m1_gcm_cipher_init(&bc, rf_2a4m1_key, 32);
+	int r = rf_2a4m1_gcm_decrypt_core(&bc, iv, aad, aad_len, ct, ct_len, tag, pt);
+	rf_2a4m1_crypto_wipe(&bc, sizeof bc);
+	return r;
+}
+
+void rf_2a4m1_gcm_gmac_vec(const uint8_t *rf_2a4m1_key, size_t key_len, const uint8_t iv[12],
+                  const uint8_t *const seg[], const size_t seg_len[], size_t nseg,
+                  uint8_t tag[16])
+{
+	struct rf_2a4m1_gcm_cipher bc;
+	uint8_t h[16], j0[16], y[16], ekj0[16];
+	size_t fill = 0;
+	uint64_t bits = 0;
+
+	rf_2a4m1_gcm_cipher_init(&bc, rf_2a4m1_key, key_len);
+	memset(h, 0, 16);
+	rf_2a4m1_gcm_cipher_enc(&bc, h, h);                 /* H = E_K(0^128) */
+
+	/* GHASH over the pieces as one string; only its end is padded with zeros. */
+	memset(y, 0, 16);
+	for (size_t s = 0; s < nseg; s++) {
+		bits += (uint64_t)seg_len[s] * 8;
+		for (size_t i = 0; i < seg_len[s]; i++) {
+			y[fill++] ^= seg[s][i];
+			if (fill == 16) {
+				rf_2a4m1_gf_mult(y, y, h);
+				fill = 0;
+			}
+		}
+	}
+	if (fill)
+		rf_2a4m1_gf_mult(y, y, h);
+	for (int i = 0; i < 8; i++)                /* [len(AAD)]_64 ‖ [0]_64 */
+		y[i] ^= (uint8_t)(bits >> (56 - 8 * i));
+	rf_2a4m1_gf_mult(y, y, h);
+
+	rf_2a4m1_gcm_j0(iv, j0);
+	rf_2a4m1_gcm_cipher_enc(&bc, j0, ekj0);
+	for (int i = 0; i < 16; i++)
+		tag[i] = (uint8_t)(y[i] ^ ekj0[i]);
+
+	rf_2a4m1_crypto_wipe(&bc, sizeof bc);
+	rf_2a4m1_crypto_wipe(h, sizeof h);
+	rf_2a4m1_crypto_wipe(y, sizeof y);
+	rf_2a4m1_crypto_wipe(ekj0, sizeof ekj0);
+}
+
+static inline bool rf_2a4m1_fc_is_qos_data(const uint8_t *hdr)
+{
+	return ((hdr[0] & 0x0c) == 0x08) && (hdr[0] & 0x80);   /* data type + QoS subtype bit */
+}
+
+static inline bool rf_2a4m1_fc_has_a4(const uint8_t *hdr)
+{
+	return (hdr[1] & 0x03) == 0x03;                        /* ToDS && FromDS */
+}
+
+static size_t rf_2a4m1_gcmp_build_aad_nonce(const uint8_t *hdr, size_t hdr_len, uint64_t pn,
+                                   uint8_t aad[RF_2A4M1_GCMP_AAD_MAX], uint8_t nonce[12])
+{
+	const bool qos = rf_2a4m1_fc_is_qos_data(hdr);
+	const bool a4  = rf_2a4m1_fc_has_a4(hdr);
+	const bool mgmt = (hdr[0] & 0x0c) == 0x00;             /* FC type == Management (individual robust mgmt under PMF) */
+
+	/* GCMP nonce = A2(6) ‖ PN(6), 12 octets — NO Nonce-Flags octet (unlike CCMP's 13-byte
+	 * flags‖A2‖PN), so there is no Management bit to set here; the mgmt distinction affects
+	 * only the AAD FC[0] masking below (§12.5.5.3.3, which mirrors CCMP's §12.5.3.3.3). */
+	memcpy(&nonce[0], hdr + 10, 6);                        /* A2 */
+	nonce[6]  = (uint8_t)(pn >> 40);
+	nonce[7]  = (uint8_t)(pn >> 32);
+	nonce[8]  = (uint8_t)(pn >> 24);
+	nonce[9]  = (uint8_t)(pn >> 16);
+	nonce[10] = (uint8_t)(pn >> 8);
+	nonce[11] = (uint8_t)(pn);
+
+	size_t o = 0;
+	aad[o++] = mgmt ? hdr[0] : (uint8_t)(hdr[0] & 0x8f);   /* §12.5.5.3.3 FC[0]: subtype bits 4-6 masked for DATA only, KEPT for mgmt (PMF interop) */
+	/* FC[1]: mask Retry/PwrMgt/MoreData -- AND Order for QoS data, exactly as ccmp.c
+	 * now does and for the same reason (§12.5.5.3.3 mirrors §12.5.3.3.3; the kernel
+	 * masks it once, in net/mac80211/wpa.c, and both our ciphers must agree with it).
+	 * WPA3 data runs through this file, so leaving the bit in here would have left the
+	 * product's second data cipher wrong after CCMP was fixed -- same expression,
+	 * same one-bit consequence. */
+	{
+		uint8_t fc1 = (uint8_t)(hdr[1] & 0xc7);
+		if (qos)
+			fc1 &= (uint8_t)~0x80;
+		aad[o++] = fc1;
+	}
+	memcpy(&aad[o], hdr + 4, 6);  o += 6;                  /* A1 */
+	memcpy(&aad[o], hdr + 10, 6); o += 6;                  /* A2 */
+	memcpy(&aad[o], hdr + 16, 6); o += 6;                  /* A3 */
+	aad[o++] = (uint8_t)(hdr[22] & 0x0f);                  /* SC: keep frag, mask seq */
+	aad[o++] = 0x00;
+	if (a4) { memcpy(&aad[o], hdr + 24, 6); o += 6; }      /* A4 (ToDS&&FromDS) */
+	if (qos) {
+		const uint8_t *qc = hdr + (a4 ? 30 : 24);
+		aad[o++] = (uint8_t)(qc[0] & 0x0f);               /* QoS: TID only */
+		aad[o++] = 0x00;
+	}
+	(void)hdr_len;
+	if (o > RF_2A4M1_GCMP_AAD_MAX)
+		return 0;                     /* unreachable while the static assert above holds */
+	return o;
+}
+
+static size_t rf_2a4m1_gcmp_encap(uint8_t *out, size_t out_cap,
+                         const uint8_t *hdr, size_t hdr_len,
+                         const uint8_t *payload, size_t payload_len,
+                         const uint8_t *tk, size_t tk_len, uint8_t key_id, uint64_t pn)
+{
+	size_t total = hdr_len + GCMP_HDR_LEN + payload_len + GCMP_MIC_LEN;
+	if (total > out_cap || hdr_len < 24)
+		return 0;
+
+	memcpy(out, hdr, hdr_len);
+	out[1] |= 0x40;                                        /* force Protected bit */
+
+	/* GCMP header (8 octets): PN0 PN1 rsvd (ExtIV|KeyID) PN2 PN3 PN4 PN5. */
+	uint8_t *gh = out + hdr_len;
+	gh[0] = (uint8_t)(pn);
+	gh[1] = (uint8_t)(pn >> 8);
+	gh[2] = 0x00;
+	gh[3] = (uint8_t)(0x20 | ((key_id & 0x3) << 6));       /* ExtIV=1 */
+	gh[4] = (uint8_t)(pn >> 16);
+	gh[5] = (uint8_t)(pn >> 24);
+	gh[6] = (uint8_t)(pn >> 32);
+	gh[7] = (uint8_t)(pn >> 40);
+
+	uint8_t aad[RF_2A4M1_GCMP_AAD_MAX], nonce[12];
+	size_t aad_len = rf_2a4m1_gcmp_build_aad_nonce(out, hdr_len, pn, aad, nonce);
+	if (aad_len == 0)
+		return 0;                     /* fail-closed: never emit a frame over a refused AAD */
+
+	uint8_t *body = out + hdr_len + GCMP_HDR_LEN;
+	uint8_t tag[16];
+	if (tk_len == GCMP256_TK_LEN)
+		rf_2a4m1_gcm256_encrypt(tk, nonce, aad, aad_len, payload, payload_len, body, tag);
+	else
+		rf_2a4m1_gcm_encrypt(tk, nonce, aad, aad_len, payload, payload_len, body, tag);
+	memcpy(body + payload_len, tag, GCMP_MIC_LEN);
+
+	rf_2a4m1_crypto_wipe(aad, sizeof aad);
+	rf_2a4m1_crypto_wipe(nonce, sizeof nonce);
+	rf_2a4m1_crypto_wipe(tag, sizeof tag);
+	return total;
+}
+
+static int rf_2a4m1_gcmp_decap(const uint8_t *in, size_t in_len, size_t hdr_len,
+                      const uint8_t *tk, size_t tk_len, uint8_t *out, size_t out_cap,
+                      uint64_t *pn_out, struct rf_2a4m1_gcmp_replay *rp)
+{
+	if (hdr_len < 24 || in_len < hdr_len + GCMP_HDR_LEN + GCMP_MIC_LEN)
+		return RF_2A4M1_GCMP_E_FORMAT;
+	const uint8_t *gh = in + hdr_len;
+	if (!(gh[3] & 0x20))                                   /* ExtIV must be set for GCMP */
+		return RF_2A4M1_GCMP_E_FORMAT;
+
+	uint64_t pn = (uint64_t)gh[0] | ((uint64_t)gh[1] << 8) |
+	              ((uint64_t)gh[4] << 16) | ((uint64_t)gh[5] << 24) |
+	              ((uint64_t)gh[6] << 32) | ((uint64_t)gh[7] << 40);
+	if (pn_out)
+		*pn_out = pn;
+
+	size_t body_len = in_len - hdr_len - GCMP_HDR_LEN - GCMP_MIC_LEN;
+	if (body_len > out_cap)
+		return RF_2A4M1_GCMP_E_FORMAT;
+
+	uint8_t aad[RF_2A4M1_GCMP_AAD_MAX], nonce[12];
+	size_t aad_len = rf_2a4m1_gcmp_build_aad_nonce(in, hdr_len, pn, aad, nonce);
+	if (aad_len == 0)
+		return RF_2A4M1_GCMP_E_FORMAT;         /* refused AAD: never verify against a short one */
+	const uint8_t *ct     = in + hdr_len + GCMP_HDR_LEN;
+	const uint8_t *rx_tag = ct + body_len;
+
+	int r = (tk_len == GCMP256_TK_LEN)
+	        ? rf_2a4m1_gcm256_decrypt(tk, nonce, aad, aad_len, ct, body_len, rx_tag, out)
+	        : rf_2a4m1_gcm_decrypt(tk, nonce, aad, aad_len, ct, body_len, rx_tag, out);
+	rf_2a4m1_crypto_wipe(aad, sizeof aad);
+	rf_2a4m1_crypto_wipe(nonce, sizeof nonce);
+	if (r != 0) {
+		rf_2a4m1_crypto_wipe(out, body_len);
+		return RF_2A4M1_GCMP_E_MIC;
+	}
+	/* MIC-BEFORE-REPLAY. This check used to sit above, before the AES-GCM verify, as a cost
+	 * optimisation -- which inverted the invariant every sibling path documents and enforces
+	 * (ccmp_decrypt_rx, bip_mmie_verify, and gcmp_decrypt_rx itself, which passes rp = NULL
+	 * here precisely to defer replay until after the MIC). The result was two public RX entry
+	 * points in ONE file with different security orderings, and an off-path attacker who could
+	 * distinguish GCMP_E_REPLAY from GCMP_E_MIC on an unauthenticated frame -- a probe of the
+	 * current PN window. No state was corrupted (the counter only advances on accept), but the
+	 * oracle was free. */
+	if (rp && rp->valid && pn <= rp->last_pn) {
+		rf_2a4m1_crypto_wipe(out, body_len);
+		return RF_2A4M1_GCMP_E_REPLAY;
+	}
+	if (rp) {                                              /* advance the window on accept */
+		rp->last_pn = pn;
+		rp->valid = true;
+	}
+	return (int)body_len;
+}
+
+size_t rf_2a4m1_gcmp_encrypt_mpdu(uint8_t *out, size_t out_cap,
+                         const uint8_t *hdr, size_t hdr_len,
+                         const uint8_t *payload, size_t payload_len,
+                         const uint8_t tk[16], uint8_t key_id, uint64_t pn)
+{
+	return rf_2a4m1_gcmp_encap(out, out_cap, hdr, hdr_len, payload, payload_len,
+	                  tk, GCMP128_TK_LEN, key_id, pn);
+}
+
+size_t rf_2a4m1_gcmp256_encrypt_mpdu(uint8_t *out, size_t out_cap,
+                            const uint8_t *hdr, size_t hdr_len,
+                            const uint8_t *payload, size_t payload_len,
+                            const uint8_t tk[32], uint8_t key_id, uint64_t pn)
+{
+	return rf_2a4m1_gcmp_encap(out, out_cap, hdr, hdr_len, payload, payload_len,
+	                  tk, GCMP256_TK_LEN, key_id, pn);
+}
+
+static int rf_2a4m1_gcmp_decap_rx(const uint8_t *in, size_t in_len, size_t hdr_len,
+                         const uint8_t *tk, size_t tk_len, uint8_t *out, size_t out_cap,
+                         uint64_t *pn_out, struct rf_2a4m1_pn_replay *rp)
+{
+	uint64_t pn = 0;
+	int r = rf_2a4m1_gcmp_decap(in, in_len, hdr_len, tk, tk_len, out, out_cap, &pn, NULL);
+	if (pn_out)
+		*pn_out = pn;
+	if (r < 0)
+		return r;                          /* GCMP_E_FORMAT / GCMP_E_MIC (crypto first) */
+	if (rp) {
+		unsigned tid = rf_2a4m1_pn_replay_tid(in);
+		if (!rf_2a4m1_pn_replay_ok(rp, tid, pn)) {
+			rf_2a4m1_crypto_wipe(out, (size_t)r);
+			return RF_2A4M1_GCMP_E_REPLAY;
+		}
+		rf_2a4m1_pn_replay_commit(rp, tid, pn);
+	}
+	return r;
+}
+
+int rf_2a4m1_gcmp_decrypt_rx(const uint8_t *in, size_t in_len, size_t hdr_len,
+                    const uint8_t tk[16], uint8_t *out, size_t out_cap,
+                    uint64_t *pn_out, struct rf_2a4m1_pn_replay *rp)
+{
+	return rf_2a4m1_gcmp_decap_rx(in, in_len, hdr_len, tk, GCMP128_TK_LEN, out, out_cap, pn_out, rp);
+}
+
+int rf_2a4m1_gcmp256_decrypt_rx(const uint8_t *in, size_t in_len, size_t hdr_len,
+                       const uint8_t tk[32], uint8_t *out, size_t out_cap,
+                       uint64_t *pn_out, struct rf_2a4m1_pn_replay *rp)
+{
+	return rf_2a4m1_gcmp_decap_rx(in, in_len, hdr_len, tk, GCMP256_TK_LEN, out, out_cap, pn_out, rp);
 }
 
 bool rf_2a4m1_owe_derive(const uint8_t priv[RF_2A4M1_P256_SCALAR_LEN],
@@ -2207,6 +3263,10 @@ void rf_2a4m1_hmac_sha1(const uint8_t *rf_2a4m1_key, size_t key_len,
 	rf_2a4m1_sha1_update(&c, pad, RF_2A4M1_SHA1_BLOCK_LEN);
 	rf_2a4m1_sha1_update(&c, inner, RF_2A4M1_SHA1_DIGEST_LEN);
 	rf_2a4m1_sha1_final(&c, out);
+	rf_2a4m1_crypto_wipe(k, sizeof k);
+	rf_2a4m1_crypto_wipe(pad, sizeof pad);
+	rf_2a4m1_crypto_wipe(inner, sizeof inner);
+	rf_2a4m1_crypto_wipe(&c, sizeof c);
 }
 
 void rf_2a4m1_pbkdf2_hmac_sha1(const uint8_t *pw, size_t pw_len,
@@ -2243,6 +3303,8 @@ void rf_2a4m1_pbkdf2_hmac_sha1(const uint8_t *pw, size_t pw_len,
 		memcpy(out + done, t, take);
 		done += take;
 		counter++;
+		rf_2a4m1_crypto_wipe(rf_2a4m1_u, sizeof rf_2a4m1_u);
+		rf_2a4m1_crypto_wipe(t, sizeof t);
 	}
 }
 
@@ -2273,6 +3335,7 @@ void rf_2a4m1_ieee80211_prf(const uint8_t *rf_2a4m1_key, size_t key_len,
 		done += take;
 		i++;
 	}
+	rf_2a4m1_crypto_wipe(r, sizeof r);
 }
 
 static int rf_2a4m1_mac_lt(const rf_2a4m1_mac_addr *x, const rf_2a4m1_mac_addr *y)
@@ -2388,9 +3451,9 @@ static void rf_2a4m1_sha256_sw_final(struct rf_2a4m1_sha256_ctx *c, uint8_t out[
 	uint64_t nbits = c->nbits;
 	uint8_t pad = 0x80;
 	rf_2a4m1_sha256_sw_update(c, &pad, 1);
-	uint8_t zero = 0;
+	uint8_t rf_2a4m1_zero = 0;
 	while (c->buf_len != 56)
-		rf_2a4m1_sha256_sw_update(c, &zero, 1);
+		rf_2a4m1_sha256_sw_update(c, &rf_2a4m1_zero, 1);
 	uint8_t len_be[8];
 	for (int i = 0; i < 8; i++)
 		len_be[i] = (uint8_t)(nbits >> (8 * (7 - i)));
@@ -2448,15 +3511,20 @@ void rf_2a4m1_hmac_sha256(const uint8_t *rf_2a4m1_key, size_t key_len,
 	rf_2a4m1_sha256_update(&c, opad, RF_2A4M1_SHA256_BLOCK_LEN);
 	rf_2a4m1_sha256_update(&c, inner, RF_2A4M1_SHA256_DIGEST_LEN);
 	rf_2a4m1_sha256_final(&c, out);
+	rf_2a4m1_crypto_wipe(k, sizeof k);
+	rf_2a4m1_crypto_wipe(ipad, sizeof ipad);
+	rf_2a4m1_crypto_wipe(opad, sizeof opad);
+	rf_2a4m1_crypto_wipe(inner, sizeof inner);
+	rf_2a4m1_crypto_wipe(&c, sizeof c);
 }
 
 void rf_2a4m1_hkdf_sha256_extract(const uint8_t *salt, size_t salt_len,
                          const uint8_t *ikm, size_t ikm_len, uint8_t prk[RF_2A4M1_SHA256_DIGEST_LEN])
 {
-	uint8_t zero[RF_2A4M1_SHA256_DIGEST_LEN];
+	uint8_t rf_2a4m1_zero[RF_2A4M1_SHA256_DIGEST_LEN];
 	if (salt == 0 || salt_len == 0) {
-		memset(zero, 0, sizeof zero);     /* RFC 5869: absent salt = HashLen zeros */
-		salt = zero;
+		memset(rf_2a4m1_zero, 0, sizeof rf_2a4m1_zero);     /* RFC 5869: absent salt = HashLen zeros */
+		salt = rf_2a4m1_zero;
 		salt_len = RF_2A4M1_SHA256_DIGEST_LEN;
 	}
 	rf_2a4m1_hmac_sha256(salt, salt_len, ikm, ikm_len, prk);   /* PRK = HMAC(salt, IKM) */
@@ -2502,7 +3570,14 @@ void rf_2a4m1_hkdf_sha256_expand(const uint8_t *prk, size_t prk_len,
 		memcpy(out + done, t, take);
 		done += take;
 		counter++;
+		rf_2a4m1_crypto_wipe(k, sizeof k);
+		rf_2a4m1_crypto_wipe(ipad, sizeof ipad);
+		rf_2a4m1_crypto_wipe(opad, sizeof opad);
+		rf_2a4m1_crypto_wipe(inner, sizeof inner);
+		rf_2a4m1_crypto_wipe(&ictx, sizeof ictx);
+		rf_2a4m1_crypto_wipe(&octx, sizeof octx);
 	}
+	rf_2a4m1_crypto_wipe(t, sizeof t);
 }
 
 void rf_2a4m1_ieee80211_kdf_length(const uint8_t *rf_2a4m1_key, size_t key_len,
@@ -2546,6 +3621,13 @@ void rf_2a4m1_ieee80211_kdf_length(const uint8_t *rf_2a4m1_key, size_t key_len,
 		memcpy(out + done, blk, take);
 		done += take;
 		i++;
+		rf_2a4m1_crypto_wipe(k, sizeof k);
+		rf_2a4m1_crypto_wipe(ipad, sizeof ipad);
+		rf_2a4m1_crypto_wipe(opad, sizeof opad);
+		rf_2a4m1_crypto_wipe(inner, sizeof inner);
+		rf_2a4m1_crypto_wipe(blk, sizeof blk);
+		rf_2a4m1_crypto_wipe(&ictx, sizeof ictx);
+		rf_2a4m1_crypto_wipe(&octx, sizeof octx);
 	}
 	/* mask trailing bits if out_bits is not a byte multiple (SAE uses 512, exact) */
 	if (out_bits % 8) {
