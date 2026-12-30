@@ -90,9 +90,9 @@ void rf_2a4m1_plat_crit_exit(void);
 #define DELBA_PARAM_TID_SHIFT    12
 #define RF_2A4M1_EAPOL_DESC_RSN  2
 #define RF_2A4M1_EAPOL_FIXED_LEN 99
-#define EAPOL_HDR_LEN   4
+#define EAPOL_HDR_LEN          4u
 #define RF_2A4M1_EAPOL_MIC_LEN   16
-#define RF_2A4M1_EAPOL_TYPE_KEY  3
+#define RF_2A4M1_EAPOL_TYPE_KEY         3u
 #define RF_2A4M1_EAPOL_VERSION   2
 #define RF_2A4M1_EDCA_ACI_MASK             0x60
 #define RF_2A4M1_EDCA_ACI_SHIFT            5
@@ -164,6 +164,11 @@ void rf_2a4m1_plat_crit_exit(void);
 #define HT_CAP_SUP_WIDTH_20_40   0x0002
 #define HT_MCS_SET_LEN         16
 #define HT_OPER_BODY_LEN       22
+#define HT_OP_SEC_CHAN_OFFSET_MASK 0x03
+#define HT_OP_STA_CHAN_WIDTH_ANY   0x04
+#define HT_RA_MAX_RUNGS 16u
+#define HT_SEC_CHAN_ABOVE          1
+#define HT_SEC_CHAN_BELOW          3
 #define RF_2A4M1_MGMT_HDR_LEN 24
 #define RF_2A4M1_MGMT_HTC_LEN  4
 #define RF_2A4M1_MGMT_SSID_MAX 32
@@ -295,6 +300,10 @@ void rf_2a4m1_plat_crit_exit(void);
 #define RF_2A4M1_PMF_WFA_OUI_0 0x50
 #define RF_2A4M1_PMF_WFA_OUI_1 0x6f
 #define RF_2A4M1_PMF_WFA_OUI_2 0x9a
+#define PMKSA_BSSID_LEN		6u
+#define PMKSA_CACHE_MAX		16u
+#define PMKSA_PMKID_LEN		16u
+#define PMKSA_PMK_MAX_LEN	48u
 #define RF_2A4M1_PN_REPLAY_NONQOS 16
 #define RF_2A4M1_PN_REPLAY_PN_MAX 0xffffffffffffULL
 #define RF_2A4M1_PN_REPLAY_TIDS   17
@@ -507,7 +516,11 @@ struct rf_2a4m1_hal_ops;
 struct rf_2a4m1_hal_tx_rate_stage;
 struct rf_2a4m1_hal_tx_status;
 struct rf_2a4m1_ht_cap;
+struct rf_2a4m1_ht_op_chan;
 struct rf_2a4m1_ht_oper;
+struct rf_2a4m1_ht_ra;
+struct rf_2a4m1_ht_ra_cfg;
+struct rf_2a4m1_ht_rc;
 struct rf_2a4m1_ie_reader;
 struct rf_2a4m1_ie_writer;
 struct rf_2a4m1_key;
@@ -518,6 +531,8 @@ struct rf_2a4m1_pmf_igtk;
 struct rf_2a4m1_pmf_oci;
 struct rf_2a4m1_pmf_rsne_info;
 struct rf_2a4m1_pmf_sa_query;
+struct rf_2a4m1_pmksa_cache;
+struct rf_2a4m1_pmksa_entry;
 struct rf_2a4m1_pn_replay;
 struct rf_2a4m1_qos_admission;
 struct rf_2a4m1_qos_ctrl;
@@ -683,6 +698,7 @@ struct rf_2a4m1_rxinfo {
 	bool     crc_err;           
 	bool     phy_err;           
 	bool     crypto_ok;         
+	bool     crypto_err;        
 	bool     ampdu;             
 	uint8_t  ppdu_cnt;          
 	 
@@ -1262,6 +1278,61 @@ struct rf_2a4m1_reorder_buf {
 	void   (*deliver)(void *ctx, uint16_t sn);
 	void    *ctx;
 };
+enum rf_2a4m1_ht_prot_mode {
+	RF_2A4M1_HT_PROT_MODE_NONE        = 0,   
+	RF_2A4M1_HT_PROT_MODE_NONMEMBER   = 1,   
+	RF_2A4M1_HT_PROT_MODE_20MHZ       = 2,   
+	RF_2A4M1_HT_PROT_MODE_NONHT_MIXED = 3,   
+};
+struct rf_2a4m1_ht_op_chan {
+	uint8_t  primary;
+	uint8_t  center;            
+	uint16_t bw_mhz;            
+};
+struct rf_2a4m1_ht_rc {
+	uint8_t  max_mcs;           
+	uint8_t  cur_mcs;           
+	uint8_t  consec_ok;         
+	uint8_t  probe_threshold;   
+};
+enum rf_2a4m1_ht_ra_phase {
+	RF_2A4M1_HT_RA_IDLE  = 0,
+	RF_2A4M1_HT_RA_PROBE = 1,
+	RF_2A4M1_HT_RA_BACK  = 2,
+};
+struct rf_2a4m1_ht_ra_cfg {
+	uint32_t win_ms;        
+	uint32_t min_frames;    
+	uint8_t  sat_pct;       
+	uint8_t  margin_pct;    
+	uint8_t  drift_mul;     
+	uint8_t  gap_max;       
+	uint8_t  lo;            
+	uint8_t  hi;            
+	uint8_t  start;         
+};
+struct rf_2a4m1_ht_ra {
+	struct rf_2a4m1_ht_ra_cfg cfg;
+	uint8_t  n_rungs;
+	uint8_t  idx;           
+	int8_t   probe_idx;     
+	uint8_t  phase;         
+	uint8_t  alt;           
+	uint8_t  collapse;      
+	uint8_t  gap[HT_RA_MAX_RUNGS];
+	uint8_t  gap_left[HT_RA_MAX_RUNGS];
+	uint64_t win_start_ms;
+	uint32_t win_bytes;
+	uint32_t win_frames;
+	uint32_t win_wait_us;
+	uint32_t base_bps;
+	uint32_t a1_bps;
+	uint32_t b_bps;
+	uint32_t drift_pct;
+	uint32_t drift_n;
+	uint32_t n_win, n_scored, n_unsat;
+	uint32_t n_probe, n_accept, n_reject, n_abort, n_collapse;
+};
 enum rf_2a4m1_fw_mcu_cmd {
 	RF_2A4M1_FW_CMD_FUN_SET_OP     = 1,     
 	RF_2A4M1_FW_CMD_LOAD_CR        = 2,
@@ -1438,6 +1509,22 @@ struct rf_2a4m1_sme_wnm {
 	struct rf_2a4m1_wnm_sleep_ap  ap;       
 	unsigned             rekeys;   
 };
+struct rf_2a4m1_pmksa_entry {
+	bool		used;
+	uint8_t		bssid[PMKSA_BSSID_LEN];
+	uint8_t		pmkid[PMKSA_PMKID_LEN];
+	uint8_t		pmk[PMKSA_PMK_MAX_LEN];
+	uint8_t		pmk_len;
+	uint8_t		akm;
+	uint64_t	created_ms;
+	uint64_t	last_used_ms;
+	uint64_t	expires_ms;	 
+};
+struct rf_2a4m1_pmksa_cache {
+	struct rf_2a4m1_pmksa_entry	entries[PMKSA_CACHE_MAX];
+	uint64_t		evictions;
+	uint64_t		expirations;
+};
 typedef void (*core_timer_cb_t)(void *ctx, uint32_t id, uint64_t now_ms);
 struct rf_2a4m1_core_timer_slot {
 	uint64_t        deadline_ms;
@@ -1591,6 +1678,7 @@ struct rf_2a4m1_sme {
 	bool      rekey_pending;    
 	bool      m3_sent;          
 	 
+	bool      rx_hw_decrypted;    
 	bool      mgmt_rx_pn_valid;
 	uint64_t  mgmt_rx_pn;
 	unsigned  mgmt_prot_replay;   
@@ -1987,6 +2075,9 @@ int rf_2a4m1_ba_reorder_next_deadline_ms(const struct rf_2a4m1_reorder_buf *rb, 
 uint16_t rf_2a4m1_ba_reorder_pending(const struct rf_2a4m1_reorder_buf *rb);
 uint32_t rf_2a4m1_ba_reorder_poll(struct rf_2a4m1_reorder_buf *rb, uint64_t now_ms);
 void rf_2a4m1_ba_reorder_release_hole(struct rf_2a4m1_reorder_buf *rb);
+rf_2a4m1_s8021x_status rf_2a4m1_ba_reorder_rx(struct rf_2a4m1_reorder_buf *rb, uint16_t sn);
+bool rf_2a4m1_ba_seq_before(uint16_t a, uint16_t b);
+uint16_t rf_2a4m1_ba_seq_sub(uint16_t a, uint16_t b);
 size_t rf_2a4m1_bip_cmac256_mmie_protect(uint8_t *out, size_t out_cap,
                                 const uint8_t *hdr, const uint8_t *body, size_t body_len,
                                 const uint8_t igtk[RF_2A4M1_BIP_IGTK256_LEN],
@@ -2167,6 +2258,8 @@ size_t rf_2a4m1_ht_cap_build(uint8_t *out, size_t cap, const struct rf_2a4m1_ht_
 bool rf_2a4m1_ht_cap_parse(const uint8_t *body, uint8_t dlen, struct rf_2a4m1_ht_cap *out);
 size_t rf_2a4m1_ht_oper_build(uint8_t *out, size_t cap, const struct rf_2a4m1_ht_oper *o);
 bool rf_2a4m1_ht_oper_parse(const uint8_t *body, uint8_t dlen, struct rf_2a4m1_ht_oper *out);
+void rf_2a4m1_ht_rc_init(struct rf_2a4m1_ht_rc *rc, uint8_t max_mcs);
+uint8_t rf_2a4m1_ht_rc_update(struct rf_2a4m1_ht_rc *rc, bool acked);
 bool rf_2a4m1_ie_read_next(struct rf_2a4m1_ie_reader *r, uint8_t *id, const uint8_t **data, uint8_t *dlen);
 bool rf_2a4m1_ie_write(struct rf_2a4m1_ie_writer *w, uint8_t id, const uint8_t *data, uint8_t dlen);
 void rf_2a4m1_ieee80211_kdf_length(const uint8_t *rf_2a4m1_key, size_t key_len,
@@ -2327,6 +2420,22 @@ size_t rf_2a4m1_pmf_sa_query_start(struct rf_2a4m1_pmf_sa_query *q, uint8_t *out
 size_t rf_2a4m1_pmf_sa_query_tick(struct rf_2a4m1_pmf_sa_query *q, uint8_t *out, size_t cap);
 size_t rf_2a4m1_pmf_td_kde_build(uint8_t *out, size_t cap, uint8_t bitmap);
 bool rf_2a4m1_pmf_td_kde_find(const uint8_t *kd, size_t len, uint8_t *bitmap);
+int rf_2a4m1_pmksa_add(struct rf_2a4m1_pmksa_cache *c,
+	      const uint8_t bssid[6], const uint8_t pmkid[PMKSA_PMKID_LEN],
+	      const uint8_t *pmk, size_t pmk_len, uint8_t akm,
+	      uint64_t now_ms, uint64_t lifetime_ms);
+bool rf_2a4m1_pmksa_del(struct rf_2a4m1_pmksa_cache *c, const uint8_t bssid[6],
+	       const uint8_t *pmkid);
+size_t rf_2a4m1_pmksa_expire(struct rf_2a4m1_pmksa_cache *c, uint64_t now_ms);
+void rf_2a4m1_pmksa_flush(struct rf_2a4m1_pmksa_cache *c);
+void rf_2a4m1_pmksa_init(struct rf_2a4m1_pmksa_cache *c);
+const struct rf_2a4m1_pmksa_entry *rf_2a4m1_pmksa_lookup_bssid(struct rf_2a4m1_pmksa_cache *c,
+					     const uint8_t bssid[6],
+					     uint64_t now_ms);
+const struct rf_2a4m1_pmksa_entry *rf_2a4m1_pmksa_lookup_pmkid(struct rf_2a4m1_pmksa_cache *c,
+					     const uint8_t bssid[6],
+					     const uint8_t pmkid[PMKSA_PMKID_LEN],
+					     uint64_t now_ms);
 bool rf_2a4m1_pspoll_parse(const uint8_t *in, size_t len, uint16_t *aid,
                   rf_2a4m1_mac_addr *bssid, rf_2a4m1_mac_addr *ta);
 enum rf_2a4m1_qos_admit_result rf_2a4m1_qos_admission_admit(struct rf_2a4m1_qos_admission *a, uint8_t tsid, uint8_t ac,
@@ -2399,6 +2508,13 @@ void rf_2a4m1_sme_ap_on_m2(struct rf_2a4m1_sme *s, const uint8_t *pdu, size_t pd
 void rf_2a4m1_sme_ap_on_m4(struct rf_2a4m1_sme *s, const uint8_t *pdu, size_t pdu_len, uint64_t rx_replay);
 size_t rf_2a4m1_sme_assoc_rsne_ie(const struct rf_2a4m1_sme *s, uint8_t *out, size_t cap);
 rf_2a4m1_s8021x_status rf_2a4m1_sme_ba_establish(struct rf_2a4m1_sme *s, uint8_t tid, uint16_t ssn);
+rf_2a4m1_s8021x_status rf_2a4m1_sme_ba_rx_data(struct rf_2a4m1_sme *s, uint8_t tid, uint16_t sn);
+void rf_2a4m1_sme_ba_rx_flush(struct rf_2a4m1_sme *s);
+void rf_2a4m1_sme_ba_rx_flush_tid(struct rf_2a4m1_sme *s, uint8_t tid);
+uint16_t rf_2a4m1_sme_ba_rx_pending(const struct rf_2a4m1_sme *s);
+uint16_t rf_2a4m1_sme_ba_rx_pending_tid(const struct rf_2a4m1_sme *s, uint8_t tid);
+uint16_t rf_2a4m1_sme_ba_rx_release_hole(struct rf_2a4m1_sme *s, uint8_t tid);
+size_t rf_2a4m1_sme_ba_rx_released(const struct rf_2a4m1_sme *s, uint16_t *out, size_t cap);
 rf_2a4m1_s8021x_status rf_2a4m1_sme_bind_hal(struct rf_2a4m1_sme *s, struct rf_2a4m1_hal *rf_2a4m1_hal);
 size_t rf_2a4m1_sme_bip_key_len(enum rf_2a4m1_pmf_bip_suite suite);
 void rf_2a4m1_sme_bip_mmie_shape(const struct rf_2a4m1_pmf_igtk *k, size_t *mmie_len, uint8_t *mmie_body);
@@ -2636,8 +2752,8 @@ static inline uint32_t rf_2a4m1_get_le32(const uint8_t *p)
 
 static inline void rf_2a4m1_put_le16(uint8_t *p, uint16_t v)
 {
-	p[0] = (uint8_t)v;
-	p[1] = (uint8_t)(v >> 8);
+	p[0] = (uint8_t)(v & 0xffu);
+	p[1] = (uint8_t)((v >> 8) & 0xffu);
 }
 
 static inline void rf_2a4m1_put_le24(uint8_t *p, uint32_t v)

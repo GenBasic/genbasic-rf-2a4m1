@@ -112,6 +112,8 @@ static bool rf_2a4m1_ft_roam_begin(struct rf_2a4m1_sme *s, const rf_2a4m1_mac_ad
 static bool rf_2a4m1_gtk_kde_parse_len(const uint8_t *in, size_t len, uint8_t *gtk, size_t expected_len);
 static bool rf_2a4m1_ies_has_eid(const uint8_t *ies, size_t len, uint8_t eid);
 static bool rf_2a4m1_mac_is_zero(const rf_2a4m1_mac_addr *m);
+static bool rf_2a4m1_pmksa_ct_eq(const uint8_t *a, const uint8_t *b, size_t n);
+static bool rf_2a4m1_pmksa_entry_expired(const struct rf_2a4m1_pmksa_entry *e, uint64_t now_ms);
 static bool rf_2a4m1_rsn_bytes_equal(const uint8_t *a, const uint8_t *b, size_t n);
 static bool rf_2a4m1_rsn_kde_find(const uint8_t *kd, size_t len, const uint8_t **body, size_t *blen);
 static bool rf_2a4m1_rx_dot11_data(struct rf_2a4m1_sme *s, const uint8_t *in, size_t len);
@@ -178,6 +180,7 @@ static void rf_2a4m1_on_ba_reorder_timeout(void *ctx, uint32_t id, uint64_t now_
 static void rf_2a4m1_on_phase_timeout(void *ctx, uint32_t id, uint64_t now_ms);
 static void rf_2a4m1_on_sa_query_timeout(void *ctx, uint32_t id, uint64_t now_ms);
 static void rf_2a4m1_on_wnm_sleep_wake(void *ctx, uint32_t id, uint64_t now_ms);
+static void rf_2a4m1_pmksa_entry_wipe(struct rf_2a4m1_pmksa_entry *e);
 static void rf_2a4m1_put_pn48(uint8_t *o, uint64_t pn)          /* big-endian, PN[0] = MSB */;
 static void rf_2a4m1_rsne_capture(struct rf_2a4m1_sme *s, const uint8_t *body, size_t len);
 static void rf_2a4m1_rx_bss_announce(struct rf_2a4m1_sme *s, const struct rf_2a4m1_mgmt_hdr *h);
@@ -808,9 +811,23 @@ int rf_2a4m1_sme_mgmt_unwrap(struct rf_2a4m1_sme *s, const uint8_t *frame, size_
 		s->mgmt_prot_badmic++;
 		return -1;
 	}
-	/* Host-sim has no FCS; SoftMAC live RX often appends APP_FCS. Try the full frame first, then
-	 * len-4 (FCS strip) if the MIC fails. */
-	bl = rf_2a4m1_sme_mgmt_aead_decrypt(s, frame, len, RF_2A4M1_BIP_MGMT_HDR_LEN, plain, cap, &pn);
+	if (s->rx_hw_decrypted) {
+		/* Plaintext between the CCMP header and the MIC; the replay check is still ours. */
+		const uint8_t *c = frame + RF_2A4M1_BIP_MGMT_HDR_LEN;
+
+		bl = (int)(len - RF_2A4M1_BIP_MGMT_HDR_LEN - 8 - mic_len);
+		if ((c[3] & 0xe0) != 0x20 || (size_t)bl > cap) {     /* ExtIV, Key ID 0 */
+			s->mgmt_prot_badmic++;
+			return -1;
+		}
+		pn = c[0] | (uint64_t)c[1] << 8 | (uint64_t)c[4] << 16 | (uint64_t)c[5] << 24 |
+		     (uint64_t)c[6] << 32 | (uint64_t)c[7] << 40;
+		memcpy(plain, c + 8, (size_t)bl);
+	} else {
+		/* Host-sim has no FCS; SoftMAC live RX often appends APP_FCS. Try the full frame
+		 * first, then len-4 (FCS strip) if the MIC fails. */
+		bl = rf_2a4m1_sme_mgmt_aead_decrypt(s, frame, len, RF_2A4M1_BIP_MGMT_HDR_LEN, plain, cap, &pn);
+	}
 	if (bl < 0 && len > RF_2A4M1_BIP_MGMT_HDR_LEN + 8 + mic_len + 4)
 		bl = rf_2a4m1_sme_mgmt_aead_decrypt(s, frame, len - 4, RF_2A4M1_BIP_MGMT_HDR_LEN, plain, cap, &pn);
 	if (bl < 0) {
@@ -1144,7 +1161,11 @@ bool rf_2a4m1_sme_entropy_gate(struct rf_2a4m1_sme *s)
 static void rf_2a4m1_sme_hal_rx(struct rf_2a4m1_hal *h, const struct rf_2a4m1_rxinfo *rx, void *ctx)
 {
 	(void)h;
-	rf_2a4m1_sme_rx((struct rf_2a4m1_sme *)ctx, rx->data, rx->len);
+	struct rf_2a4m1_sme *s = (struct rf_2a4m1_sme *)ctx;
+
+	s->rx_hw_decrypted = rx->crypto_ok;
+	rf_2a4m1_sme_rx(s, rx->data, rx->len);
+	s->rx_hw_decrypted = false;
 }
 
 rf_2a4m1_s8021x_status rf_2a4m1_sme_bind_hal(struct rf_2a4m1_sme *s, struct rf_2a4m1_hal *rf_2a4m1_hal)
@@ -3210,7 +3231,10 @@ void rf_2a4m1_ft_ap_on_reassoc(struct rf_2a4m1_sme *s, const uint8_t *body, size
 	/* RIC (resource reservation): if the STA's Reassoc-Req carried a RIC-Request (an RDE, EID 57 —
 	 * possibly after the OCI element) in the protected trailing, grant/deny each resource and answer
 	 * with a RIC-Response inside the Reassoc-Resp. Scan the trailing-after-name for the RDE. */
-	uint8_t ric_resp[128]; size_t ric_resp_len = 0;
+	/* The Reassoc-Resp trailing after the PMKR1Name = [RIC-Response (if any)][KEK-wrapped GTK] —
+	 * both inside the FTE-MIC scope. Build both directly into respextra to keep the stack frame
+	 * below CONFIG_FRAME_WARN=2048 under KASAN. */
+	uint8_t respextra[RF_2A4M1_SME_KDE_MAX + 128]; size_t ric_resp_len = 0;
 	{
 		const uint8_t *region = tr + RF_2A4M1_FT_KEY_NAME_LEN;
 		size_t region_len = trl - RF_2A4M1_FT_KEY_NAME_LEN;
@@ -3228,7 +3252,7 @@ void rf_2a4m1_ft_ap_on_reassoc(struct rf_2a4m1_sme *s, const uint8_t *body, size
 						st[i] = s->ft->ric_ap_deny ? RF_2A4M1_RIC_STATUS_DENIED : RF_2A4M1_RIC_STATUS_SUCCESS;
 						if (s->ft->ric_ap_deny) s->ft->ric_ap_denials++; else s->ft->ric_ap_grants++;
 					}
-					ric_resp_len = rf_2a4m1_ric_response_build(ric_resp, sizeof ric_resp, rq.rdie_id,
+					ric_resp_len = rf_2a4m1_ric_response_build(respextra, 128, rq.rdie_id,
 					                                  rq.rf_2a4m1_tspec, st, rq.count);
 				}
 				break;
@@ -3287,20 +3311,15 @@ void rf_2a4m1_ft_ap_on_reassoc(struct rf_2a4m1_sme *s, const uint8_t *body, size
 		rf_2a4m1_pmf_igtk_wipe(&s->igtk);
 		rf_2a4m1_pmf_igtk_wipe(&s->bigtk);
 	}
-	uint8_t wrapped[RF_2A4M1_SME_KDE_MAX];
-	size_t wl = s->crypto->key_wrap(wrapped, sizeof wrapped, &s->ptk[RF_2A4M1_SME_KEK_OFF], kde, kl);
+	size_t wl = s->crypto->key_wrap(&respextra[ric_resp_len], sizeof respextra - ric_resp_len,
+	                                &s->ptk[RF_2A4M1_SME_KEK_OFF], kde, kl);
 	rf_2a4m1_crypto_wipe(kde, sizeof kde);
-	if (wl == 0)
+	if (wl == 0) {
+		rf_2a4m1_crypto_wipe(respextra, sizeof respextra);
 		return;
-	/* the Reassoc-Resp trailing after the PMKR1Name = [RIC-Response (if any)][KEK-wrapped GTK] —
-	 * both inside the FTE-MIC scope. The STA knows whether a RIC-Response leads (it sent the
-	 * RIC-Request), so the wrapped-GTK "rest" is located unambiguously. */
-	uint8_t respextra[RF_2A4M1_SME_KDE_MAX + 160];
-	size_t re = 0;
-	if (ric_resp_len) { memcpy(&respextra[re], ric_resp, ric_resp_len); re += ric_resp_len; }
-	memcpy(&respextra[re], wrapped, wl); re += wl;
-	rf_2a4m1_ft_tx_reassoc(s, RF_2A4M1_SME_FT_REASSOC_RESP, 6, &s->self, respextra, re);
-	rf_2a4m1_crypto_wipe(wrapped, sizeof wrapped);
+	}
+	rf_2a4m1_ft_tx_reassoc(s, RF_2A4M1_SME_FT_REASSOC_RESP, 6, &s->self, respextra, ric_resp_len + wl);
+	rf_2a4m1_crypto_wipe(respextra, sizeof respextra);
 	s->ptk_installed = s->gtk_installed = true;
 	rf_2a4m1_sme_install_data_key(s);                          /* KRACK: keep RX PN state on a same-TK reinstall */
 	s->connected = true;
@@ -3749,6 +3768,99 @@ rf_2a4m1_s8021x_status rf_2a4m1_sme_ba_establish(struct rf_2a4m1_sme *s, uint8_t
 	return RF_2A4M1_S8021X_OK;
 }
 
+rf_2a4m1_s8021x_status rf_2a4m1_sme_ba_rx_data(struct rf_2a4m1_sme *s, uint8_t tid, uint16_t sn)
+{
+	struct rf_2a4m1_ba_rx_session *sess;
+	uint16_t before;
+	rf_2a4m1_s8021x_status rc;
+	s->ba_rel_n = 0;
+	/* the MPDU is routed to ITS OWN TID's window. Before this, one window served
+	 * whichever TID negotiated last and every other TID's data bypassed reordering. */
+	if (tid >= RF_2A4M1_BA_RX_TID_MAX || !s->ba_rx[tid].valid)
+		return RF_2A4M1_S8021X_ERR_STATE;       /* no agreement on this TID — deliver immediately */
+	sess = &s->ba_rx[tid];
+	before = sess->reorder.win_start;
+	rc = rf_2a4m1_ba_reorder_rx(&sess->reorder, sn);
+	if (rc != RF_2A4M1_S8021X_OK) {
+		s->ba_reorder_drop++;          /* duplicate or below the window: the caller drops it */
+		return rc;
+	}
+	s->ba_reorder_in++;
+	sess->rx_n++;
+	/* TIME-FREE stall guard. mac80211 arms a reorder timer; this core has no clock, so it
+	 * counts MPDUs instead: N consecutive accepted MPDUs that did not advance WinStart while
+	 * something is held means the MPDU at WinStart is lost for good. Flush it out rather than
+	 * park the window forever (the §4.10 failure mode, in the receive direction). */
+	if (sess->reorder.win_start == before && rf_2a4m1_ba_reorder_pending(&sess->reorder) > 0) {
+		if (s->ba_rx_stall_max && ++sess->stall >= s->ba_rx_stall_max) {
+			/* Release the HOLE (one SN), not the whole window: ba_reorder_flush
+			 * advances WinStartB by win_size, which throws it AHEAD of the
+			 * peer's live sequence numbers and makes every subsequent MPDU
+			 * "below the window" — measured as an 86.6 % loss on silicon. */
+			rf_2a4m1_ba_reorder_release_hole(&sess->reorder);
+			sess->stall = 0;
+		}
+	} else {
+		sess->stall = 0;
+	}
+	return RF_2A4M1_S8021X_OK;
+}
+
+size_t rf_2a4m1_sme_ba_rx_released(const struct rf_2a4m1_sme *s, uint16_t *out, size_t cap)
+{
+	size_t i, n = s->ba_rel_n;
+	if (!out)
+		return 0;
+	if (n > cap)
+		n = cap;
+	for (i = 0; i < n; i++)
+		out[i] = s->ba_rel_sn[i];
+	return n;
+}
+
+void rf_2a4m1_sme_ba_rx_flush_tid(struct rf_2a4m1_sme *s, uint8_t tid)
+{
+	s->ba_rel_n = 0;
+	if (tid >= RF_2A4M1_BA_RX_TID_MAX || !s->ba_rx[tid].valid)
+		return;
+	rf_2a4m1_ba_reorder_flush(&s->ba_rx[tid].reorder);
+	s->ba_rx[tid].stall = 0;
+}
+
+void rf_2a4m1_sme_ba_rx_flush(struct rf_2a4m1_sme *s)
+{
+	uint8_t t;
+	for (t = 0; t < RF_2A4M1_BA_RX_TID_MAX; t++)
+		rf_2a4m1_sme_ba_rx_flush_tid(s, t);
+}
+
+uint16_t rf_2a4m1_sme_ba_rx_pending_tid(const struct rf_2a4m1_sme *s, uint8_t tid)
+{
+	if (tid >= RF_2A4M1_BA_RX_TID_MAX || !s->ba_rx[tid].valid)
+		return 0;
+	return rf_2a4m1_ba_reorder_pending(&s->ba_rx[tid].reorder);
+}
+
+uint16_t rf_2a4m1_sme_ba_rx_pending(const struct rf_2a4m1_sme *s)
+{
+	uint16_t n = 0; uint8_t t;
+	for (t = 0; t < RF_2A4M1_BA_RX_TID_MAX; t++)
+		n = (uint16_t)(n + rf_2a4m1_sme_ba_rx_pending_tid(s, t));
+	return n;
+}
+
+uint16_t rf_2a4m1_sme_ba_rx_release_hole(struct rf_2a4m1_sme *s, uint8_t tid)
+{
+	s->ba_rel_n = 0;
+	if (tid >= RF_2A4M1_BA_RX_TID_MAX || !s->ba_rx[tid].valid)
+		return 0;
+	if (rf_2a4m1_ba_reorder_pending(&s->ba_rx[tid].reorder) == 0)
+		return 0;             /* nothing held: no hole to release */
+	rf_2a4m1_ba_reorder_release_hole(&s->ba_rx[tid].reorder);
+	s->ba_rx[tid].stall = 0;
+	return s->ba_rel_n;
+}
+
 void rf_2a4m1_sme_bip_mmie_shape(const struct rf_2a4m1_pmf_igtk *k, size_t *mmie_len, uint8_t *mmie_body)
 {
 	if (k && (k->suite == RF_2A4M1_PMF_BIP_GMAC128 || k->suite == RF_2A4M1_PMF_BIP_GMAC256 ||
@@ -3962,6 +4074,197 @@ void rf_2a4m1_sme_sa_query_tick(struct rf_2a4m1_sme *s)
 	size_t qn = rf_2a4m1_pmf_sa_query_tick(&s->sa_query, q, sizeof q);
 	if (qn)
 		rf_2a4m1_sa_query_tx(s, q, qn);
+}
+
+static bool rf_2a4m1_pmksa_ct_eq(const uint8_t *a, const uint8_t *b, size_t n)
+{
+	uint8_t diff = 0;
+
+	for (size_t i = 0; i < n; i++)
+		diff |= (uint8_t)(a[i] ^ b[i]);
+	return diff == 0;
+}
+
+static bool rf_2a4m1_pmksa_entry_expired(const struct rf_2a4m1_pmksa_entry *e, uint64_t now_ms)
+{
+	return e->expires_ms != 0 && now_ms >= e->expires_ms;
+}
+
+static void rf_2a4m1_pmksa_entry_wipe(struct rf_2a4m1_pmksa_entry *e)
+{
+	rf_2a4m1_crypto_wipe(e, sizeof(*e));
+}
+
+void rf_2a4m1_pmksa_init(struct rf_2a4m1_pmksa_cache *c)
+{
+	if (!c)
+		return;
+	rf_2a4m1_crypto_wipe(c, sizeof(*c));
+}
+
+void rf_2a4m1_pmksa_flush(struct rf_2a4m1_pmksa_cache *c)
+{
+	if (!c)
+		return;
+	for (size_t i = 0; i < PMKSA_CACHE_MAX; i++)
+		rf_2a4m1_pmksa_entry_wipe(&c->entries[i]);
+}
+
+size_t rf_2a4m1_pmksa_expire(struct rf_2a4m1_pmksa_cache *c, uint64_t now_ms)
+{
+	size_t n = 0;
+
+	if (!c)
+		return 0;
+	for (size_t i = 0; i < PMKSA_CACHE_MAX; i++) {
+		if (c->entries[i].used && rf_2a4m1_pmksa_entry_expired(&c->entries[i], now_ms)) {
+			rf_2a4m1_pmksa_entry_wipe(&c->entries[i]);
+			c->expirations++;
+			n++;
+		}
+	}
+	return n;
+}
+
+int rf_2a4m1_pmksa_add(struct rf_2a4m1_pmksa_cache *c,
+	      const uint8_t bssid[6], const uint8_t pmkid[PMKSA_PMKID_LEN],
+	      const uint8_t *pmk, size_t pmk_len, uint8_t akm,
+	      uint64_t now_ms, uint64_t lifetime_ms)
+{
+	int slot = -1;
+
+	if (!c || !bssid || !pmkid || !pmk || pmk_len == 0 ||
+	    pmk_len > PMKSA_PMK_MAX_LEN)
+		return -1;
+
+	rf_2a4m1_pmksa_expire(c, now_ms);
+
+	/* Update existing (bssid, pmkid) entry in place. */
+	for (size_t i = 0; i < PMKSA_CACHE_MAX; i++) {
+		struct rf_2a4m1_pmksa_entry *e = &c->entries[i];
+
+		if (e->used &&
+		    rf_2a4m1_pmksa_ct_eq(e->bssid, bssid, PMKSA_BSSID_LEN) &&
+		    rf_2a4m1_pmksa_ct_eq(e->pmkid, pmkid, PMKSA_PMKID_LEN)) {
+			slot = (int)i;
+			break;
+		}
+	}
+
+	/* Otherwise take the first free slot. */
+	if (slot < 0) {
+		for (size_t i = 0; i < PMKSA_CACHE_MAX; i++) {
+			if (!c->entries[i].used) {
+				slot = (int)i;
+				break;
+			}
+		}
+	}
+
+	/* Cache full: evict least-recently-used slot. */
+	if (slot < 0) {
+		size_t victim = 0;
+		for (size_t i = 1; i < PMKSA_CACHE_MAX; i++) {
+			if (c->entries[i].last_used_ms < c->entries[victim].last_used_ms)
+				victim = i;
+		}
+		rf_2a4m1_pmksa_entry_wipe(&c->entries[victim]);
+		c->evictions++;
+		slot = (int)victim;
+	} else {
+		rf_2a4m1_pmksa_entry_wipe(&c->entries[slot]);
+	}
+
+	{
+		struct rf_2a4m1_pmksa_entry *e = &c->entries[slot];
+
+		e->used = true;
+		memcpy(e->bssid, bssid, PMKSA_BSSID_LEN);
+		memcpy(e->pmkid, pmkid, PMKSA_PMKID_LEN);
+		memcpy(e->pmk, pmk, pmk_len);
+		e->pmk_len = (uint8_t)pmk_len;
+		e->akm = akm;
+		e->created_ms = now_ms;
+		e->last_used_ms = now_ms;
+		e->expires_ms = lifetime_ms ? (now_ms + lifetime_ms) : 0;
+	}
+	return 0;
+}
+
+const struct rf_2a4m1_pmksa_entry *rf_2a4m1_pmksa_lookup_bssid(struct rf_2a4m1_pmksa_cache *c,
+					     const uint8_t bssid[6],
+					     uint64_t now_ms)
+{
+	struct rf_2a4m1_pmksa_entry *best = NULL;
+
+	if (!c || !bssid)
+		return NULL;
+	for (size_t i = 0; i < PMKSA_CACHE_MAX; i++) {
+		struct rf_2a4m1_pmksa_entry *e = &c->entries[i];
+
+		if (!e->used)
+			continue;
+		if (rf_2a4m1_pmksa_entry_expired(e, now_ms)) {
+			rf_2a4m1_pmksa_entry_wipe(e);
+			c->expirations++;
+			continue;
+		}
+		if (rf_2a4m1_pmksa_ct_eq(e->bssid, bssid, PMKSA_BSSID_LEN)) {
+			if (!best || e->created_ms >= best->created_ms)
+				best = e;
+		}
+	}
+	if (best)
+		best->last_used_ms = now_ms;
+	return best;
+}
+
+const struct rf_2a4m1_pmksa_entry *rf_2a4m1_pmksa_lookup_pmkid(struct rf_2a4m1_pmksa_cache *c,
+					     const uint8_t bssid[6],
+					     const uint8_t pmkid[PMKSA_PMKID_LEN],
+					     uint64_t now_ms)
+{
+	if (!c || !bssid || !pmkid)
+		return NULL;
+	for (size_t i = 0; i < PMKSA_CACHE_MAX; i++) {
+		struct rf_2a4m1_pmksa_entry *e = &c->entries[i];
+
+		if (!e->used)
+			continue;
+		if (rf_2a4m1_pmksa_entry_expired(e, now_ms)) {
+			rf_2a4m1_pmksa_entry_wipe(e);
+			c->expirations++;
+			continue;
+		}
+		if (rf_2a4m1_pmksa_ct_eq(e->bssid, bssid, PMKSA_BSSID_LEN) &&
+		    rf_2a4m1_pmksa_ct_eq(e->pmkid, pmkid, PMKSA_PMKID_LEN)) {
+			e->last_used_ms = now_ms;
+			return e;
+		}
+	}
+	return NULL;
+}
+
+bool rf_2a4m1_pmksa_del(struct rf_2a4m1_pmksa_cache *c, const uint8_t bssid[6],
+	       const uint8_t *pmkid)
+{
+	bool removed = false;
+
+	if (!c || !bssid)
+		return false;
+	for (size_t i = 0; i < PMKSA_CACHE_MAX; i++) {
+		struct rf_2a4m1_pmksa_entry *e = &c->entries[i];
+
+		if (!e->used)
+			continue;
+		if (!rf_2a4m1_pmksa_ct_eq(e->bssid, bssid, PMKSA_BSSID_LEN))
+			continue;
+		if (pmkid && !rf_2a4m1_pmksa_ct_eq(e->pmkid, pmkid, PMKSA_PMKID_LEN))
+			continue;
+		rf_2a4m1_pmksa_entry_wipe(e);
+		removed = true;
+	}
+	return removed;
 }
 
 bool rf_2a4m1_qos_scan_ies(const uint8_t *ies, size_t len,

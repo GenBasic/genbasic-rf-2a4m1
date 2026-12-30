@@ -13,6 +13,7 @@
  */
 #include <linux/module.h>
 #include <linux/netdevice.h>
+#include <linux/ethtool.h>
 #include <linux/etherdevice.h>
 #include <linux/random.h>
 #include <linux/string.h>
@@ -1788,6 +1789,7 @@ static int rf_2a4m1_cfg_connect(struct wiphy *wiphy, struct net_device *ndev,
 		memzero_explicit(pmk, sizeof(pmk));
 		return ret;
 	}
+	rf_2a4m1_ba_hold_flush(dev);
 
 	mutex_lock(&dev->sme_lock);
 	dev->sta_linked = false;
@@ -1868,11 +1870,11 @@ static int rf_2a4m1_cfg_connect(struct wiphy *wiphy, struct net_device *ndev,
 
 	/* Start the link stats fresh: last connect's signal/rate must not leak
 	 * into this one's get_station before a single frame has been heard. */
-	spin_lock(&dev->link_lock);
+	spin_lock_bh(&dev->link_lock);
 	dev->peer_rssi_valid = false;
 	dev->peer_rxrate_valid = false;
 	dev->peer_txrate_valid = false;
-	spin_unlock(&dev->link_lock);
+	spin_unlock_bh(&dev->link_lock);
 	dev->connected_jiffies = 0;
 	/* C22: a fresh attempt starts with no outstanding SAE frame and with the retransmit row
 	 * free to print this attempt's counters. Without the snapshot reset a second attempt that
@@ -1903,6 +1905,7 @@ static int rf_2a4m1_cfg_disconnect(struct wiphy *wiphy, struct net_device *ndev,
 	/* Sync: a poll still running would report "connected" or load keys after this returns.
 	 * The worker takes no wiphy, wdev or rtnl lock, so waiting here is safe. */
 	cancel_delayed_work_sync(&dev->connect_work);
+	rf_2a4m1_ba_hold_flush(dev);
 	mutex_lock(&dev->sme_lock);
 	rf_2a4m1_sme_timers_cancel_all(&dev->sme_timers);
 	mutex_unlock(&dev->sme_lock);
@@ -3087,9 +3090,263 @@ static int rf_2a4m1_cfg_get_tx_power(struct wiphy *wiphy,
 			? (int)rf_2a4m1_band_2ghz.channels[0].max_reg_power
 			: (int)rf_2a4m1_band_2ghz.channels[0].max_power;
 	}
+	if (dev->tx_power_limited && dev->tx_power_limit_dbm < pwr)
+		pwr = dev->tx_power_limit_dbm;
 	*dbm = pwr;
 	return 0;
 }
+
+static int rf_2a4m1_cfg_set_tx_power(struct wiphy *wiphy,
+				     struct wireless_dev *wdev,
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
+				     int radio_idx,
+#endif
+				     enum nl80211_tx_power_setting type,
+				     int mbm)
+{
+	struct rf_2a4m1_dev *dev = rf_2a4m1_from_wiphy(wiphy);
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
+	(void)radio_idx;
+#endif
+	(void)wdev;
+	switch (type) {
+	case NL80211_TX_POWER_AUTOMATIC:
+		dev->tx_power_limited = false;
+		return 0;
+	case NL80211_TX_POWER_LIMITED:
+	case NL80211_TX_POWER_FIXED:
+		dev->tx_power_limited = true;
+		dev->tx_power_limit_dbm = clamp_t(int, MBM_TO_DBM(mbm), 0, 20);
+		return 0;
+	default:
+		return -EINVAL;
+	}
+}
+
+static int rf_2a4m1_cfg_get_channel(struct wiphy *wiphy,
+				    struct wireless_dev *wdev,
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 19, 0)
+				    unsigned int link_id,
+#endif
+				    struct cfg80211_chan_def *chandef)
+{
+	struct rf_2a4m1_dev *dev = rf_2a4m1_from_wiphy(wiphy);
+	struct ieee80211_channel *chan = NULL;
+	int freq;
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 19, 0)
+	(void)link_id;
+#endif
+	(void)wdev;
+	if (dev->cur_channel > 0) {
+		freq = ieee80211_channel_to_frequency(dev->cur_channel,
+						      NL80211_BAND_2GHZ);
+		if (freq)
+			chan = ieee80211_get_channel(wiphy, freq);
+	}
+	if (!chan)
+		chan = dev->connect_chan;
+	if (!chan)
+		return -ENODATA;
+	cfg80211_chandef_create(chandef, chan,
+				(dev->sta_linked || dev->ap_up)
+					? NL80211_CHAN_HT20
+					: NL80211_CHAN_NO_HT);
+	return 0;
+}
+
+static int rf_2a4m1_cfg_dump_survey(struct wiphy *wiphy,
+				    struct net_device *ndev,
+				    int idx, struct survey_info *survey)
+{
+	struct rf_2a4m1_dev *dev = rf_2a4m1_from_wiphy(wiphy);
+	struct ieee80211_supported_band *sband = wiphy->bands[NL80211_BAND_2GHZ];
+	struct ieee80211_channel *chan;
+
+	(void)ndev;
+	if (!sband || idx < 0 || idx >= (int)sband->n_channels)
+		return -ENOENT;
+	chan = &sband->channels[idx];
+	memset(survey, 0, sizeof(*survey));
+	survey->channel = chan;
+	survey->filled = SURVEY_INFO_NOISE_DBM;
+	survey->noise = -92;
+	if (dev->cur_channel > 0 && chan->hw_value == dev->cur_channel) {
+		survey->filled |= SURVEY_INFO_IN_USE | SURVEY_INFO_TIME;
+		survey->time = jiffies_to_msecs(jiffies);
+	}
+	return 0;
+}
+
+static const char rf_2a4m1_ethtool_stat_names[][ETH_GSTRING_LEN] = {
+	"tx_bulk_sub",
+	"tx_bulk_done",
+	"tx_bulk_err",
+	"tx_bulk_sub_fail",
+	"tx_inflight",
+	"tx_q_stops",
+	"rx_urb_sub",
+	"rx_urb_errs",
+	"rx_netdev_ok",
+	"rx_nd_delivered",
+	"rx_nd_drop_kmalloc",
+	"rx_nd_drop_ccmp",
+	"rx_nd_drop_skb",
+	"rx_nd_ccmp_replay",
+	"rx_nd_ccmp_mic",
+	"rx_data_protected",
+	"rx_data_decrypt_ok",
+	"rx_mic_err",
+	"txs_reports",
+	"txs_valid_enc",
+	"txs_success_enc",
+	"tx_rc_mcs",
+	"rx_ba_in",
+	"rx_ba_dup",
+	"rx_ba_timeout",
+	"rx_ba_evict",
+};
+
+static void rf_2a4m1_ethtool_get_drvinfo(struct net_device *ndev,
+					 struct ethtool_drvinfo *info)
+{
+	struct rf_2a4m1_dev *dev = rf_2a4m1_from_ndev(ndev);
+
+	strscpy(info->driver, "rf-2a4m1", sizeof(info->driver));
+	strscpy(info->version, RF_2A4M1_VERSION, sizeof(info->version));
+	if (dev && dev->udev)
+		usb_make_path(dev->udev, info->bus_info, sizeof(info->bus_info));
+}
+
+static int rf_2a4m1_ethtool_get_sset_count(struct net_device *ndev, int sset)
+{
+	(void)ndev;
+	if (sset == ETH_SS_STATS)
+		return ARRAY_SIZE(rf_2a4m1_ethtool_stat_names);
+	return -EOPNOTSUPP;
+}
+
+static void rf_2a4m1_ethtool_get_strings(struct net_device *ndev, u32 sset,
+					 u8 *data)
+{
+	(void)ndev;
+	if (sset == ETH_SS_STATS)
+		memcpy(data, rf_2a4m1_ethtool_stat_names,
+		       sizeof(rf_2a4m1_ethtool_stat_names));
+}
+
+static void rf_2a4m1_ethtool_get_stats(struct net_device *ndev,
+				       struct ethtool_stats *stats, u64 *data)
+{
+	struct rf_2a4m1_dev *dev = rf_2a4m1_from_ndev(ndev);
+	int i = 0;
+
+	(void)stats;
+	if (!dev)
+		return;
+	data[i++] = (u64)(u32)atomic_read(&dev->tx_bulk_sub);
+	data[i++] = (u64)(u32)atomic_read(&dev->tx_bulk_done);
+	data[i++] = (u64)(u32)atomic_read(&dev->tx_bulk_err);
+	data[i++] = (u64)(u32)atomic_read(&dev->tx_bulk_sub_fail);
+	data[i++] = (u64)(u32)atomic_read(&dev->tx_inflight);
+	data[i++] = (u64)(u32)atomic_read(&dev->tx_q_stops);
+	data[i++] = (u64)(u32)atomic_read(&dev->rx_urb_sub);
+	data[i++] = (u64)(u32)atomic_read(&dev->rx_urb_errs);
+	data[i++] = (u64)(u32)atomic_read(&dev->rx_netdev_ok);
+	data[i++] = (u64)(u32)atomic_read(&dev->rx_nd_delivered);
+	data[i++] = (u64)(u32)atomic_read(&dev->rx_nd_drop_kmalloc);
+	data[i++] = (u64)(u32)atomic_read(&dev->rx_nd_drop_ccmp);
+	data[i++] = (u64)(u32)atomic_read(&dev->rx_nd_drop_skb);
+	data[i++] = (u64)(u32)atomic_read(&dev->rx_nd_ccmp_replay);
+	data[i++] = (u64)(u32)atomic_read(&dev->rx_nd_ccmp_mic);
+	data[i++] = (u64)(u32)atomic_read(&dev->rx_data_protected);
+	data[i++] = (u64)(u32)atomic_read(&dev->rx_data_decrypt_ok);
+	data[i++] = (u64)(u32)atomic_read(&dev->rx_mic_err);
+	data[i++] = (u64)(u32)atomic_read(&dev->txs_reports);
+	data[i++] = (u64)(u32)atomic_read(&dev->txs_valid[RF_2A4M1_PID_ENCRYPTED]);
+	data[i++] = (u64)(u32)atomic_read(&dev->txs_success[RF_2A4M1_PID_ENCRYPTED]);
+	spin_lock_bh(&dev->link_lock);
+	data[i++] = (u64)dev->tx_rc.cur_mcs;
+	spin_unlock_bh(&dev->link_lock);
+	data[i++] = (u64)(u32)atomic_read(&dev->rx_ba_in);
+	data[i++] = (u64)(u32)atomic_read(&dev->rx_ba_dup);
+	data[i++] = (u64)(u32)atomic_read(&dev->rx_ba_timeout);
+	data[i++] = (u64)(u32)atomic_read(&dev->rx_ba_evict);
+}
+
+static int rf_2a4m1_cfg_set_pmksa(struct wiphy *wiphy,
+				  struct net_device *ndev,
+				  struct cfg80211_pmksa *pmksa)
+{
+	struct rf_2a4m1_dev *dev = rf_2a4m1_from_wiphy(wiphy);
+	static const u8 zero_pmk[32] = { 0 };
+	const u8 *pmk;
+	size_t pmk_len;
+	u8 akm;
+	u64 lifetime_ms;
+	int rc;
+
+	if (!dev || !pmksa || !pmksa->bssid || !pmksa->pmkid)
+		return -EINVAL;
+
+	if (pmksa->pmk && pmksa->pmk_len > 0) {
+		if (pmksa->pmk_len > PMKSA_PMK_MAX_LEN)
+			return -EINVAL;
+		pmk = pmksa->pmk;
+		pmk_len = pmksa->pmk_len;
+		akm = 1;	/* PMKSA_AKM_PSK */
+	} else {
+		pmk = zero_pmk;
+		pmk_len = sizeof(zero_pmk);
+		akm = 0;	/* PMKSA_AKM_NONE */
+	}
+	lifetime_ms = (u64)pmksa->pmk_lifetime * 1000ULL;
+
+	mutex_lock(&dev->pmksa_lock);
+	rc = rf_2a4m1_pmksa_add(&dev->pmksa, pmksa->bssid, pmksa->pmkid,
+				pmk, pmk_len, akm,
+				rf_2a4m1_plat_time_ms(), lifetime_ms);
+	mutex_unlock(&dev->pmksa_lock);
+	return rc == 0 ? 0 : -EINVAL;
+}
+
+static int rf_2a4m1_cfg_del_pmksa(struct wiphy *wiphy,
+				  struct net_device *ndev,
+				  struct cfg80211_pmksa *pmksa)
+{
+	struct rf_2a4m1_dev *dev = rf_2a4m1_from_wiphy(wiphy);
+	bool removed;
+
+	if (!dev || !pmksa || !pmksa->bssid)
+		return -EINVAL;
+
+	mutex_lock(&dev->pmksa_lock);
+	removed = rf_2a4m1_pmksa_del(&dev->pmksa, pmksa->bssid, pmksa->pmkid);
+	mutex_unlock(&dev->pmksa_lock);
+	return removed ? 0 : -ENOENT;
+}
+
+static int rf_2a4m1_cfg_flush_pmksa(struct wiphy *wiphy,
+				    struct net_device *ndev)
+{
+	struct rf_2a4m1_dev *dev = rf_2a4m1_from_wiphy(wiphy);
+
+	if (!dev)
+		return -EINVAL;
+
+	mutex_lock(&dev->pmksa_lock);
+	rf_2a4m1_pmksa_flush(&dev->pmksa);
+	mutex_unlock(&dev->pmksa_lock);
+	return 0;
+}
+
+static const struct ethtool_ops rf_2a4m1_ethtool_ops = {
+	.get_drvinfo		= rf_2a4m1_ethtool_get_drvinfo,
+	.get_sset_count		= rf_2a4m1_ethtool_get_sset_count,
+	.get_strings		= rf_2a4m1_ethtool_get_strings,
+	.get_ethtool_stats	= rf_2a4m1_ethtool_get_stats,
+};
 
 static const struct cfg80211_ops rf_2a4m1_cfg80211_ops = {
 	.scan			= rf_2a4m1_cfg_scan,
@@ -3122,7 +3379,13 @@ static const struct cfg80211_ops rf_2a4m1_cfg80211_ops = {
 	.get_station		= rf_2a4m1_cfg_get_station,
 	.dump_station		= rf_2a4m1_cfg_dump_station,
 	.set_power_mgmt		= rf_2a4m1_cfg_set_power_mgmt,
+	.set_tx_power		= rf_2a4m1_cfg_set_tx_power,
 	.get_tx_power		= rf_2a4m1_cfg_get_tx_power,
+	.get_channel		= rf_2a4m1_cfg_get_channel,
+	.dump_survey		= rf_2a4m1_cfg_dump_survey,
+	.set_pmksa		= rf_2a4m1_cfg_set_pmksa,
+	.del_pmksa		= rf_2a4m1_cfg_del_pmksa,
+	.flush_pmksa		= rf_2a4m1_cfg_flush_pmksa,
 };
 
 /* ================================================================== */
@@ -3220,6 +3483,7 @@ struct wiphy *rf_2a4m1_wiphy_alloc(struct device *parent)
 	 */
 	wiphy->mgmt_stypes = rf_2a4m1_mgmt_stypes;
 	wiphy->max_ap_assoc_sta = RF_2A4M1_AP_STA_MAX;
+	wiphy->max_num_pmkids = PMKSA_CACHE_MAX;
 	/*
 	 * hostapd 2.10, with no device AP SME, sets use_monitor unless the
 	 * wiphy advertises both NL80211_CMD_PROBE_CLIENT (.probe_client) and
@@ -3326,9 +3590,11 @@ int rf_2a4m1_cfg80211_register(struct rf_2a4m1_dev *dev)
 	dev->wdev.iftype = NL80211_IFTYPE_STATION;
 	ndev->ieee80211_ptr = &dev->wdev;
 	ndev->netdev_ops = &rf_2a4m1_netdev_ops;
+	ndev->ethtool_ops = &rf_2a4m1_ethtool_ops;
 	SET_NETDEV_DEV(ndev, wiphy_dev(dev->wiphy));
 	eth_hw_addr_set(ndev, dev->macaddr.a);
 
+	rf_2a4m1_napi_start(dev);
 	ret = register_netdev(ndev);
 	if (ret) {
 		dev_err(dev->dev, "register_netdev failed: %d\n", ret);
@@ -3338,6 +3604,7 @@ int rf_2a4m1_cfg80211_register(struct rf_2a4m1_dev *dev)
 
 err_free:
 	rf_2a4m1_usb_quiesce(dev);	/* RX has been live since chip_init and uses ndev */
+	rf_2a4m1_napi_stop(dev);
 	free_netdev(ndev);
 	dev->ndev = NULL;
 err_wiphy:
@@ -3361,6 +3628,7 @@ void rf_2a4m1_cfg80211_unregister(struct rf_2a4m1_dev *dev)
 	 * good. Only then may ndev go: RX delivery and TX completion both use it. */
 	rf_2a4m1_usb_quiesce(dev);
 	if (dev->ndev) {
+		rf_2a4m1_napi_stop(dev);
 		free_netdev(dev->ndev);
 		dev->ndev = NULL;
 	}

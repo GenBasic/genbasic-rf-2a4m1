@@ -140,4 +140,12 @@
 	cfg80211_probe_status((ndev), (peer), (cookie), (acked), 0, false, GFP_KERNEL)
 #endif
 
+/* 6.1: netif_napi_add() dropped the weight argument (always NAPI_POLL_WEIGHT). */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
+#define rf_2a4m1_napi_add(ndev, napi, poll)	netif_napi_add((ndev), (napi), (poll))
+#else
+#define rf_2a4m1_napi_add(ndev, napi, poll) \
+	netif_napi_add((ndev), (napi), (poll), NAPI_POLL_WEIGHT)
+#endif
+
 #endif /* RF_2A4M1_COMPAT_H */

@@ -970,6 +970,10 @@ static void rf_2a4m1_tx_complete(struct urb *urb)
 			dev->ndev->stats.tx_bytes += ctx->account_len;
 		}
 	}
+	if (atomic_dec_return(&dev->tx_inflight) <= RF_2A4M1_TX_INFLIGHT_LO &&
+	    dev->ndev && dev->state != RF_2A4M1_STATE_REMOVING &&
+	    netif_queue_stopped(dev->ndev))
+		netif_wake_queue(dev->ndev);
 	kfree(ctx);
 	kfree(urb->transfer_buffer);
 	usb_free_urb(urb);
@@ -1023,6 +1027,11 @@ static int rf_2a4m1_bulk_out_async(struct rf_2a4m1_dev *dev, int ep_idx,
 		return ret;
 	}
 	atomic_inc(&dev->tx_bulk_sub);
+	if (atomic_inc_return(&dev->tx_inflight) >= RF_2A4M1_TX_INFLIGHT_HI &&
+	    dev->ndev && !netif_queue_stopped(dev->ndev)) {
+		netif_stop_queue(dev->ndev);
+		atomic_inc(&dev->tx_q_stops);
+	}
 	return 0;
 }
 
@@ -1059,6 +1068,7 @@ static void rf_2a4m1_ap_tim_work_fn(struct work_struct *work);
 static void rf_2a4m1_ap_ps_retry_fn(struct work_struct *work);
 static void rf_2a4m1_ap_grp_dtim_fn(struct work_struct *work);
 static void rf_2a4m1_ap_txstat_work_fn(struct work_struct *work);
+static void rf_2a4m1_ba_ro_work(struct work_struct *work);
 
 int rf_2a4m1_usb_probe_setup(struct rf_2a4m1_dev *dev)
 {
@@ -1067,7 +1077,14 @@ int rf_2a4m1_usb_probe_setup(struct rf_2a4m1_dev *dev)
 
 	init_usb_anchor(&dev->tx_anchor);
 	skb_queue_head_init(&dev->rx_queue);
+	__skb_queue_head_init(&dev->rx_up);
+	skb_queue_head_init(&dev->napi_queue);
 	INIT_WORK(&dev->rx_work, rf_2a4m1_rx_work);
+	INIT_DELAYED_WORK(&dev->ba_ro_work, rf_2a4m1_ba_ro_work);
+	dev->rx_ccmp_scratch = kmalloc(RF_2A4M1_RX_CCMP_SCRATCH_SZ, GFP_KERNEL);
+	if (dev->rx_ccmp_scratch)
+		dev->rx_ccmp_scratch_sz = RF_2A4M1_RX_CCMP_SCRATCH_SZ;
+	rf_2a4m1_ht_rc_init(&dev->tx_rc, 7);
 	/* The AP-side items live here too, not in start_ap: they are queued from TX and
 	 * PS paths (rf_2a4m1_ap_beacon_tim_update, the txrec drain, the PS retry) whose
 	 * guards are data, not code, so "it can only happen once the AP is up" was a
@@ -1572,7 +1589,7 @@ int rf_2a4m1_usb_set_hw_mac(struct rf_2a4m1_dev *dev, const u8 *mac)
  * their callers via tp->pktid.
  */
 #define RF_2A4M1_PID_CLEARTEXT		1	/* WIV=1 connect mgmt / EAPOL       */
-#define RF_2A4M1_PID_ENCRYPTED		2	/* WIV=0 HW-CCMP data frame to AP   */
+/* RF_2A4M1_PID_ENCRYPTED (2) is defined in rf-2a4m1.h */
 #define RF_2A4M1_PID_BOGUS		3	/* WIV=0 frame to a bogus BSSID     */
 #define RF_2A4M1_PID_INJECT		4	/* monitor injection; TX status     */
 #define RF_2A4M1_PID_APMGMT		5	/* AP mgmt that waits for an ACK    */
@@ -6942,6 +6959,207 @@ static void rf_2a4m1_sta_eapol_rx(struct rf_2a4m1_dev *dev, const struct ieee802
  * The core carries no 802.11->802.3 helper, so this is a minimal
  * LLC/SNAP deframe done in the glue.
  */
+/* Batched NAPI poll for RX data frames so TCP segments merge via GRO instead of
+ * traversing the network stack one frame at a time. */
+static int rf_2a4m1_napi_poll(struct napi_struct *napi, int budget)
+{
+	struct rf_2a4m1_dev *dev = container_of(napi, struct rf_2a4m1_dev, napi);
+	struct sk_buff *skb;
+	int n = 0;
+
+	while (n < budget && (skb = skb_dequeue(&dev->napi_queue))) {
+		n++;
+		if (!dev->ndev || !netif_running(dev->ndev))
+			kfree_skb(skb);
+		else if (rf_2a4m1_rx_gro)
+			napi_gro_receive(napi, skb);
+		else
+			netif_receive_skb(skb);
+	}
+	if (n < budget)
+		napi_complete_done(napi, n);
+	return n;
+}
+
+void rf_2a4m1_napi_start(struct rf_2a4m1_dev *dev)
+{
+	if (!dev->ndev || dev->napi_started)
+		return;
+	rf_2a4m1_napi_add(dev->ndev, &dev->napi, rf_2a4m1_napi_poll);
+	napi_enable(&dev->napi);
+	dev->napi_started = true;
+}
+
+void rf_2a4m1_napi_stop(struct rf_2a4m1_dev *dev)
+{
+	if (!dev->napi_started)
+		return;
+	dev->napi_started = false;
+	napi_disable(&dev->napi);
+	netif_napi_del(&dev->napi);
+	skb_queue_purge(&dev->napi_queue);
+	skb_queue_purge(&dev->rx_up);
+}
+
+static void rf_2a4m1_rx_up_flush(struct rf_2a4m1_dev *dev)
+{
+	if (skb_queue_empty(&dev->rx_up))
+		return;
+	if (!dev->napi_started) {
+		struct sk_buff *skb;
+
+		while ((skb = __skb_dequeue(&dev->rx_up)))
+			netif_rx(skb);
+		return;
+	}
+	spin_lock_bh(&dev->napi_queue.lock);
+	skb_queue_splice_tail_init(&dev->rx_up, &dev->napi_queue);
+	napi_schedule(&dev->napi);
+	spin_unlock_bh(&dev->napi_queue.lock);
+}
+
+struct rf_2a4m1_rx_cb {
+	u64	pn;
+	u8	tid;
+	u8	has_pn;
+};
+
+static void rf_2a4m1_rx_deliver_skb(struct rf_2a4m1_dev *dev,
+				    struct sk_buff *skb)
+{
+	struct net_device *ndev = dev->ndev;
+	struct rf_2a4m1_rx_cb *cb = (struct rf_2a4m1_rx_cb *)skb->cb;
+	unsigned int frame_len = skb->len;
+
+	BUILD_BUG_ON(sizeof(*cb) > sizeof(skb->cb));
+	if (!ndev) {
+		kfree_skb(skb);
+		return;
+	}
+	/* Commit per-TID 48-bit CCMP PN replay on in-order delivery (under sme_lock)
+	 * so out-of-order A-MPDU retransmissions held in the BA reorder window are
+	 * not false-rejected before the hole closes. */
+	if (cb->has_pn) {
+		if (!rf_2a4m1_pn_replay_ok(&dev->sme.data_rx_replay,
+					   cb->tid, cb->pn)) {
+			atomic_inc(&dev->rx_nd_ccmp_replay);
+			ndev->stats.rx_dropped++;
+			ndev->stats.rx_errors++;
+			kfree_skb(skb);
+			return;
+		}
+		rf_2a4m1_pn_replay_commit(&dev->sme.data_rx_replay,
+					  cb->tid, cb->pn);
+	}
+	skb->protocol = eth_type_trans(skb, ndev);
+	ndev->stats.rx_packets++;
+	ndev->stats.rx_bytes += frame_len;
+	/* The ONLY exit that actually hands the frame to the stack. This one must
+	 * track the net_device's own rx_packets; if it does not, the instrument is
+	 * wrong before its readings mean anything. */
+	atomic_inc(&dev->rx_nd_delivered);
+	if (dev->napi_started) {
+		__skb_queue_tail(&dev->rx_up, skb);
+		if (skb_queue_len(&dev->rx_up) >= RF_2A4M1_RX_UP_BATCH)
+			rf_2a4m1_rx_up_flush(dev);
+	} else {
+		netif_rx(skb);
+	}
+}
+
+static bool rf_2a4m1_ba_gap_due(struct sk_buff *const *hold,
+				const unsigned long *hold_at,
+				u16 ws, unsigned long now,
+				unsigned long timeout, unsigned long *wait)
+{
+	unsigned int i;
+
+	for (i = 0; i < RF_2A4M1_BA_HOLD; i++) {
+		u8 slot = (u8)((ws + i) & (RF_2A4M1_BA_HOLD - 1));
+
+		if (!hold[slot])
+			continue;
+		if (time_after_eq(now, hold_at[slot] + timeout))
+			return true;
+		*wait = (hold_at[slot] + timeout) - now;
+		if (*wait == 0)
+			*wait = 1;
+		return false;
+	}
+	return true;
+}
+
+static void rf_2a4m1_ba_deliver_released(struct rf_2a4m1_dev *dev, u8 tid,
+					 const u16 *rel, size_t n)
+{
+	size_t i;
+
+	for (i = 0; i < n; i++) {
+		u8 slot = (u8)(rel[i] & (RF_2A4M1_BA_HOLD - 1));
+		struct sk_buff *h = dev->ba_hold[tid][slot];
+
+		dev->ba_hold[tid][slot] = NULL;
+		if (h)
+			rf_2a4m1_rx_deliver_skb(dev, h);
+	}
+}
+
+static void rf_2a4m1_ba_ro_work(struct work_struct *work)
+{
+	struct rf_2a4m1_dev *dev = container_of(work, struct rf_2a4m1_dev,
+						ba_ro_work.work);
+	unsigned long timeout = msecs_to_jiffies(RF_2A4M1_BA_TIMEOUT_MS);
+	unsigned long wait, next = MAX_JIFFY_OFFSET;
+	u16 rel[RF_2A4M1_BA_HOLD];
+	u8 tid;
+
+	if (!dev->ndev || dev->state == RF_2A4M1_STATE_REMOVING)
+		return;
+	mutex_lock(&dev->sme_lock);
+	for (tid = 0; tid < RF_2A4M1_BA_TIDS; tid++) {
+		while (rf_2a4m1_sme_ba_rx_pending_tid(&dev->sme, tid) > 0) {
+			u16 ws = dev->sme.ba_rx[tid].reorder.win_start;
+			size_t n;
+
+			if (!rf_2a4m1_ba_gap_due(dev->ba_hold[tid],
+						 dev->ba_hold_at[tid],
+						 ws, jiffies, timeout, &wait)) {
+				next = min(next, wait);
+				break;
+			}
+			rf_2a4m1_sme_ba_rx_release_hole(&dev->sme, tid);
+			atomic_inc(&dev->rx_ba_timeout);
+			n = rf_2a4m1_sme_ba_rx_released(&dev->sme, rel,
+							RF_2A4M1_BA_HOLD);
+			rf_2a4m1_ba_deliver_released(dev, tid, rel, n);
+		}
+	}
+	rf_2a4m1_rx_up_flush(dev);
+	if (next != MAX_JIFFY_OFFSET)
+		schedule_delayed_work(&dev->ba_ro_work, next);
+	mutex_unlock(&dev->sme_lock);
+}
+
+void rf_2a4m1_ba_hold_flush(struct rf_2a4m1_dev *dev)
+{
+	u8 tid, i;
+
+	if (!dev)
+		return;
+	cancel_delayed_work_sync(&dev->ba_ro_work);
+	mutex_lock(&dev->sme_lock);
+	rf_2a4m1_sme_ba_rx_flush(&dev->sme);
+	for (tid = 0; tid < RF_2A4M1_BA_TIDS; tid++) {
+		for (i = 0; i < RF_2A4M1_BA_HOLD; i++) {
+			if (dev->ba_hold[tid][i]) {
+				kfree_skb(dev->ba_hold[tid][i]);
+				dev->ba_hold[tid][i] = NULL;
+			}
+		}
+	}
+	mutex_unlock(&dev->sme_lock);
+}
+
 static bool rf_2a4m1_rx_to_netdev(struct rf_2a4m1_dev *dev,
 				  const u8 *data, u16 len, bool hw_decrypted,
 				  u32 rxinfo)
@@ -6952,10 +7170,13 @@ static bool rf_2a4m1_rx_to_netdev(struct rf_2a4m1_dev *dev,
 	unsigned int hdrlen;
 	const u8 *snap, *payload, *da, *sa, *body;
 	u16 ethertype, plen, body_len;
-	unsigned int frame_len;
 	struct sk_buff *skb;
 	u8 *eth;
 	u8 *decbuf = NULL;			/* CCMP plaintext scratch (Protected) */
+	bool decbuf_alloc = false;
+	u64 rx_pn = 0;
+	u8 rx_pn_tid = 0;
+	bool rx_has_pn = false;
 
 	if (!ndev || len < sizeof(struct ieee80211_hdr))
 		return false;
@@ -7054,23 +7275,22 @@ static bool rf_2a4m1_rx_to_netdev(struct rf_2a4m1_dev *dev,
 					     ((u64)body[5] << 24) |
 					     ((u64)body[6] << 32) |
 					     ((u64)body[7] << 40);
-					/* S8-6: enforce per-TID 48-bit CCMP PN replay on
-					 * HW-decrypted unicast STA frames (hardware does not
-					 * validate PN). */
+					/* S8-6: read-only per-TID 48-bit CCMP PN replay
+					 * pre-check before BA reorder; committed on
+					 * in-order delivery in rf_2a4m1_rx_deliver_skb(). */
 					if (!dev->ap_up &&
 					    !is_multicast_ether_addr(hdr->addr1)) {
-						tid = ieee80211_is_data_qos(fc)
-							? (unsigned int)(ieee80211_get_qos_ctl(hdr)[0] & 0x0f)
-							: (unsigned int)(ARRAY_SIZE(dev->sme.data_rx_replay.highest) - 1);
-						if (dev->sme.data_rx_replay.seen[tid] &&
-						    pn <= dev->sme.data_rx_replay.highest[tid]) {
+						tid = rf_2a4m1_pn_replay_tid(data);
+						if (!rf_2a4m1_pn_replay_ok(&dev->sme.data_rx_replay,
+									   tid, pn)) {
 							atomic_inc(&dev->rx_nd_ccmp_replay);
 							ndev->stats.rx_dropped++;
 							ndev->stats.rx_errors++;
 							return true;
 						}
-						dev->sme.data_rx_replay.highest[tid] = pn;
-						dev->sme.data_rx_replay.seen[tid] = true;
+						rx_pn = pn;
+						rx_pn_tid = (u8)tid;
+						rx_has_pn = true;
 					}
 					body     += 8;	/* CCMP header retained -> skip it */
 					body_len -= 8;
@@ -7093,16 +7313,36 @@ static bool rf_2a4m1_rx_to_netdev(struct rf_2a4m1_dev *dev,
 			if (!dev->sme.data_key_valid)
 				return false;		/* no TK yet -> core path */
 
-			decbuf = kmalloc(len, GFP_ATOMIC);
-			if (!decbuf) {
-				ndev->stats.rx_dropped++;
-				atomic_inc(&dev->rx_nd_drop_kmalloc);
-				return true;		/* consumed (dropped) */
+			if (dev->rx_ccmp_scratch &&
+			    len <= dev->rx_ccmp_scratch_sz) {
+				decbuf = dev->rx_ccmp_scratch;
+			} else {
+				decbuf = kmalloc(len, GFP_ATOMIC);
+				if (!decbuf) {
+					ndev->stats.rx_dropped++;
+					atomic_inc(&dev->rx_nd_drop_kmalloc);
+					return true;	/* consumed (dropped) */
+				}
+				decbuf_alloc = true;
 			}
+			/* Crypto + MIC verify first; pass rp=NULL so PN replay is
+			 * checked read-only here (before BA reorder) and committed on
+			 * in-order delivery in rf_2a4m1_rx_deliver_skb(). */
 			r = rf_2a4m1_ccmp_decrypt_rx(data, len, hdrlen,
 						     dev->sme.installed_tk,
-						     decbuf, len, NULL,
-						     &dev->sme.data_rx_replay);
+						     decbuf, len, &rx_pn,
+						     NULL);
+			if (r >= 0) {
+				unsigned int tid = rf_2a4m1_pn_replay_tid(data);
+
+				if (!rf_2a4m1_pn_replay_ok(&dev->sme.data_rx_replay,
+							   tid, rx_pn)) {
+					r = RF_2A4M1_CCMP_RX_E_REPLAY;
+				} else {
+					rx_pn_tid = (u8)tid;
+					rx_has_pn = true;
+				}
+			}
 			if (r < 0) {
 				dev_dbg(dev->dev, "ccmp rx drop (%s)\n",
 					r == RF_2A4M1_CCMP_RX_E_REPLAY ?
@@ -7140,7 +7380,8 @@ static bool rf_2a4m1_rx_to_netdev(struct rf_2a4m1_dev *dev,
 					atomic_inc(&dev->rx_nd_ccmp_replay);
 				else
 					atomic_inc(&dev->rx_nd_ccmp_mic);
-				kfree(decbuf);
+				if (decbuf_alloc)
+					kfree(decbuf);
 				return true;		/* consumed (dropped) */
 			}
 			body     = decbuf;
@@ -7229,9 +7470,14 @@ static bool rf_2a4m1_rx_to_netdev(struct rf_2a4m1_dev *dev,
 			goto to_core;
 		if (!ap) {
 			/* Under the group key any member could have written it. */
-			if (!is_multicast_ether_addr(hdr->addr1))
+			if (!is_multicast_ether_addr(hdr->addr1)) {
+				if (rx_has_pn)
+					rf_2a4m1_pn_replay_commit(&dev->sme.data_rx_replay,
+								  rx_pn_tid, rx_pn);
 				rf_2a4m1_sta_eapol_rx(dev, hdr, snap, body_len);
-			kfree(decbuf);
+			}
+			if (decbuf_alloc)
+				kfree(decbuf);
 			return true;
 		}
 		{
@@ -7265,7 +7511,8 @@ static bool rf_2a4m1_rx_to_netdev(struct rf_2a4m1_dev *dev,
 	if (!skb) {
 		ndev->stats.rx_dropped++;
 		atomic_inc(&dev->rx_nd_drop_skb);
-		kfree(decbuf);
+		if (decbuf_alloc)
+			kfree(decbuf);
 		return true;			/* consumed (dropped) -- not to core */
 	}
 	eth = skb_put(skb, ETH_HLEN);
@@ -7276,17 +7523,61 @@ static bool rf_2a4m1_rx_to_netdev(struct rf_2a4m1_dev *dev,
 	if (plen)
 		skb_put_data(skb, payload, plen);	/* copies out of body */
 
-	kfree(decbuf);				/* plaintext now owned by the skb */
+	if (decbuf_alloc)
+		kfree(decbuf);			/* plaintext now owned by the skb */
 
-	frame_len = skb->len;
-	skb->protocol = eth_type_trans(skb, ndev);
-	ndev->stats.rx_packets++;
-	ndev->stats.rx_bytes += frame_len;
-	/* The ONLY exit that actually hands the frame to the stack. This one must
-	 * track the net_device's own rx_packets; if it does not, the instrument is
-	 * wrong before its readings mean anything. */
-	atomic_inc(&dev->rx_nd_delivered);
-	netif_rx(skb);
+	{
+		struct rf_2a4m1_rx_cb *cb = (struct rf_2a4m1_rx_cb *)skb->cb;
+
+		memset(cb, 0, sizeof(*cb));
+		cb->pn = rx_pn;
+		cb->tid = rx_pn_tid;
+		cb->has_pn = rx_has_pn ? 1 : 0;
+	}
+
+	/* Recipient A-MPDU Block Ack reorder (STA unicast QoS data only).
+	 * Called under dev->sme_lock. */
+	if (rf_2a4m1_rx_ba_reorder && !dev->ap_up &&
+	    ieee80211_is_data_qos(fc) &&
+	    ether_addr_equal(hdr->addr1, dev->macaddr.a)) {
+		u8 tid = ieee80211_get_qos_ctl(hdr)[0] & 0x0f;
+		u16 sn = le16_to_cpu(hdr->seq_ctrl) >> 4;
+
+		if (tid < RF_2A4M1_BA_TIDS) {
+			int brc = rf_2a4m1_sme_ba_rx_data(&dev->sme, tid, sn);
+
+			if (brc == RF_2A4M1_S8021X_ERR_REJECTED) {
+				atomic_inc(&dev->rx_ba_dup);
+				kfree_skb(skb);
+				return true;
+			}
+			if (brc == RF_2A4M1_S8021X_OK) {
+				u16 rel[RF_2A4M1_BA_HOLD];
+				u8 slot = (u8)(sn & (RF_2A4M1_BA_HOLD - 1));
+				size_t n;
+
+				atomic_inc(&dev->rx_ba_in);
+				if (dev->ba_hold[tid][slot]) {
+					atomic_inc(&dev->rx_ba_evict);
+					rf_2a4m1_rx_deliver_skb(dev,
+						dev->ba_hold[tid][slot]);
+				}
+				dev->ba_hold[tid][slot] = skb;
+				dev->ba_hold_at[tid][slot] = jiffies;
+				n = rf_2a4m1_sme_ba_rx_released(&dev->sme, rel,
+								RF_2A4M1_BA_HOLD);
+				rf_2a4m1_ba_deliver_released(dev, tid, rel, n);
+				if (rf_2a4m1_sme_ba_rx_pending(&dev->sme) > 0)
+					schedule_delayed_work(&dev->ba_ro_work,
+						msecs_to_jiffies(RF_2A4M1_BA_TIMEOUT_MS));
+				else
+					cancel_delayed_work(&dev->ba_ro_work);
+				return true;
+			}
+		}
+	}
+
+	rf_2a4m1_rx_deliver_skb(dev, skb);
 	return true;
 
 to_core:
@@ -7294,7 +7585,8 @@ to_core:
 	 * Not bridged (non-SNAP / EAPOL / too short).  The core (SME) owns it, so
 	 * hand the ORIGINAL frame back by returning false; free the CCMP scratch.
 	 */
-	kfree(decbuf);
+	if (decbuf_alloc)
+		kfree(decbuf);
 	return false;
 }
 
@@ -7343,6 +7635,7 @@ static void rf_2a4m1_rx_work(struct work_struct *work)
 			rf_2a4m1_rx_process_seg(dev, skb->data, skb->len);
 		kfree_skb(skb);
 	}
+	rf_2a4m1_rx_up_flush(dev);
 }
 
 /* RX URB completion (softirq): walk every DMA segment the transfer aggregated,
@@ -8552,7 +8845,7 @@ static void rf_2a4m1_rx_process_seg(struct rf_2a4m1_dev *dev,
 		    ether_addr_equal(info.data + 10, dev->connect_bssid)) {
 			u16 fc0 = (u16)(info.data[0] | ((u16)info.data[1] << 8));
 
-			spin_lock(&dev->link_lock);
+			spin_lock_bh(&dev->link_lock);
 			dev->peer_rssi = info.rssi;
 			dev->peer_rssi_valid = true;
 			/*
@@ -8569,7 +8862,7 @@ static void rf_2a4m1_rx_process_seg(struct rf_2a4m1_dev *dev,
 				dev->peer_rx_sgi      = info.short_gi;
 				dev->peer_rxrate_valid = true;
 			}
-			spin_unlock(&dev->link_lock);
+			spin_unlock_bh(&dev->link_lock);
 		}
 
 		/*
@@ -9131,6 +9424,7 @@ void rf_2a4m1_usb_rx_stop(struct rf_2a4m1_dev *dev)
 	 * never got delivered.
 	 */
 	cancel_work_sync(&dev->rx_work);
+	rf_2a4m1_ba_hold_flush(dev);
 	usb_kill_anchored_urbs(&dev->tx_anchor);
 	skb_queue_purge(&dev->rx_queue);
 	dev->rx_running = false;
@@ -9192,6 +9486,9 @@ void rf_2a4m1_usb_quiesce(struct rf_2a4m1_dev *dev)
 		dev->ap_sta_ps[i] = NULL;
 	}
 	spin_unlock_bh(&rf_2a4m1_ap_ps_lock);
+	kfree(dev->rx_ccmp_scratch);
+	dev->rx_ccmp_scratch = NULL;
+	dev->rx_ccmp_scratch_sz = 0;
 }
 
 /* The two trace files outlive the device on purpose (they are read after it is gone), but not
@@ -9294,10 +9591,14 @@ int rf_2a4m1_usb_install_hw_keys(struct rf_2a4m1_dev *dev)
 	rf_2a4m1_reg_rmw(dev, MT_WCID_DROP(idx), MT_WCID_DROP_MASK(idx), 0);
 
 	memcpy(dev->hw_tk, tk, sizeof(dev->hw_tk));
-	if (!dev->hw_key_installed)		/* a new link: no group key of an earlier one */
+	if (!dev->hw_key_installed) {		/* a new link: no group key of an earlier one */
 		for (i = 1; i <= 3; i++)
 			rf_2a4m1_reg_rmw(dev, MT_SKEY_MODE_0(0),
 					 MT_SKEY_MODE_MASK << MT_SKEY_MODE_SHIFT(0, i), 0);
+		spin_lock_bh(&dev->link_lock);
+		rf_2a4m1_ht_rc_init(&dev->tx_rc, 7);
+		spin_unlock_bh(&dev->link_lock);
+	}
 	rf_2a4m1_usb_install_hw_gtk(dev);
 
 	/* BSSID -> MYBSS filter (the RX crypto engine's gate). */
@@ -9375,8 +9676,16 @@ int rf_2a4m1_usb_hw_data_tx(struct rf_2a4m1_dev *dev, const u8 *eth,
 	tp.wcid     = dev->hw_wcid;	/* TXWI.wcid = pairwise slot */
 	tp.key_slot = dev->hw_wcid;	/* != 0xff => WIV=0 => chip encrypts */
 	tp.ac       = 1;		/* AC_BE */
-	tp.gen      = RF_2A4M1_HAL_GEN_LEGACY;
-	tp.phy_mode = RF_2A4M1_HAL_PHY_OFDM;	/* OFDM 6 Mbps -- robust */
+	if (rf_2a4m1_tx_rate_adapt && !is_multicast_ether_addr(da)) {
+		spin_lock_bh(&dev->link_lock);
+		tp.mcs = dev->tx_rc.cur_mcs;
+		spin_unlock_bh(&dev->link_lock);
+		tp.gen      = RF_2A4M1_HAL_GEN_HT;
+		tp.phy_mode = RF_2A4M1_HAL_PHY_HT;
+	} else {
+		tp.gen      = RF_2A4M1_HAL_GEN_LEGACY;
+		tp.phy_mode = RF_2A4M1_HAL_PHY_OFDM;	/* OFDM 6 Mbps -- robust */
+	}
 	tp.bw_mhz   = 20;
 	tp.n_ss     = 1;
 	/* Stamp the encrypted-class pktid so the MAC posts a TX-status report we
@@ -9547,11 +9856,13 @@ static void rf_2a4m1_drain_tx_status(struct rf_2a4m1_dev *dev)
 		 * frames, not the steady-state link rate.
 		 */
 		if (pid == RF_2A4M1_PID_ENCRYPTED) {
-			spin_lock(&dev->link_lock);
+			spin_lock_bh(&dev->link_lock);
 			dev->peer_tx_rate_word =
 				(u16)((fifo >> MT_TXS_FIFO_RATE_SHIFT) & 0xffff);
 			dev->peer_txrate_valid = true;
-			spin_unlock(&dev->link_lock);
+			if (rf_2a4m1_tx_rate_adapt && ackreq)
+				rf_2a4m1_ht_rc_update(&dev->tx_rc, success);
+			spin_unlock_bh(&dev->link_lock);
 		}
 		if (pid == RF_2A4M1_PID_APMGMT) {
 			dev_info(dev->dev,
@@ -11533,17 +11844,17 @@ static void rf_2a4m1_ap_clear_pmf(struct rf_2a4m1_dev *dev)
  * bit clear; NL80211_CMD_FRAME does not encrypt them. */
 static bool rf_2a4m1_ap_robust_mgmt(const u8 *frm, size_t len)
 {
-	u16 fc;
+	__le16 fc;
 	u8 cat;
 
 	if (!frm || len < 24)
 		return false;
-	fc = get_unaligned_le16(frm);
+	fc = get_unaligned((const __le16 *)frm);
 	if (ieee80211_is_deauth(fc) || ieee80211_is_disassoc(fc))
 		return true;
 	if (!ieee80211_is_action(fc) || len < 25)
 		return false;
-	if (fc & IEEE80211_FCTL_PROTECTED)
+	if (ieee80211_has_protected(fc))
 		return true;
 	cat = frm[24];
 	return cat != WLAN_CATEGORY_PUBLIC &&

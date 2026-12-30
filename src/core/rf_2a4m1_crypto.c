@@ -61,6 +61,11 @@ static inline bool rf_2a4m1_ccmp_fc_has_a4(const uint8_t *hdr);
 static inline bool rf_2a4m1_ccmp_fc_is_qos_data(const uint8_t *hdr);
 static inline bool rf_2a4m1_fc_has_a4(const uint8_t *hdr);
 static inline bool rf_2a4m1_fc_is_qos_data(const uint8_t *hdr);
+static inline uint64_t rf_2a4m1_gcmp_be64(const uint8_t p[8]);
+static inline void rf_2a4m1_bs16_gf_sq(const uint16_t a[8], uint16_t r[8]);
+static inline void rf_2a4m1_bs16_pack(const uint8_t s[16], uint16_t b[8]);
+static inline void rf_2a4m1_bs16_unpack(const uint16_t b[8], uint8_t s[16]);
+static inline void rf_2a4m1_gcmp_put_be64(uint8_t p[8], uint64_t v);
 static int rf_2a4m1_bip_gmac_verify_impl(const uint8_t *frame, size_t frame_len,
                                 const uint8_t *igtk, bool aes256,
                                 uint64_t *replay_ctr, uint16_t *key_id_out);
@@ -101,7 +106,6 @@ static uint32_t rf_2a4m1_ror32(uint32_t x, unsigned n);
 static uint32_t rf_2a4m1_u256_sub_borrow(uint32_t r[8], const uint32_t a[8], const uint32_t b[8]);
 static uint8_t rf_2a4m1_gf_inv(uint8_t x);
 static uint8_t rf_2a4m1_gf_mul(uint8_t a, uint8_t b);
-static uint8_t rf_2a4m1_inv_sbox(uint8_t y);
 static uint8_t rf_2a4m1_rotl8(uint8_t x, int n);
 static uint8_t rf_2a4m1_sbox(uint8_t x);
 static uint8_t rf_2a4m1_xtime(uint8_t x);
@@ -130,6 +134,8 @@ static void rf_2a4m1_bip_compute_mic(const uint8_t *hdr, const uint8_t *body, si
 static void rf_2a4m1_bip_gmac_compute_mic(const uint8_t *hdr, const uint8_t *body, size_t body_len,
                                  const uint8_t *mmie, const uint8_t *igtk, bool aes256,
                                  uint8_t mic[RF_2A4M1_BIP_GMAC_MIC_LEN]);
+static void rf_2a4m1_bs16_gf_inv(const uint16_t x[8], uint16_t out[8]);
+static void rf_2a4m1_bs16_gf_mul(const uint16_t a[8], const uint16_t b[8], uint16_t r[8]);
 static void rf_2a4m1_cr_unlock(unsigned long flags);
 static void rf_2a4m1_ctr_drbg_update(struct rf_2a4m1_ctr_drbg *d, const uint8_t provided[CTR_DRBG_SEEDLEN]);
 static void rf_2a4m1_fe_add(rf_2a4m1_fe r, const rf_2a4m1_fe a, const rf_2a4m1_fe b);
@@ -161,11 +167,14 @@ static void rf_2a4m1_gcm_ghash(const uint8_t h[16],
                       const uint8_t *aad, size_t aad_len,
                       const uint8_t *ct, size_t ct_len, uint8_t out[16]);
 static void rf_2a4m1_gcm_j0(const uint8_t iv[12], uint8_t j0[16]);
-static void rf_2a4m1_gf_mult(uint8_t out[16], const uint8_t a[16], const uint8_t b[16]);
-static void rf_2a4m1_ghash_blocks(uint8_t y[16], const uint8_t h[16],
+static void rf_2a4m1_gf_mult_table(uint8_t y[16], const uint64_t th[16], const uint64_t tl[16]);
+static void rf_2a4m1_ghash_blocks(uint8_t y[16], const uint64_t th[16], const uint64_t tl[16],
                          const uint8_t *data, size_t len);
+static void rf_2a4m1_ghash_init_table(const uint8_t h[16], uint64_t th[16], uint64_t tl[16]);
 static void rf_2a4m1_inc32(uint8_t ctr[16]);
 static void rf_2a4m1_inc_v(uint8_t v[CTR_DRBG_BLOCKLEN]);
+static void rf_2a4m1_inv_mix_columns(uint8_t s[16]);
+static void rf_2a4m1_inv_sub_bytes_bs16(uint8_t s[16]);
 static void rf_2a4m1_jac_add(struct rf_2a4m1_jac *out, const struct rf_2a4m1_jac *a, const struct rf_2a4m1_jac *b);
 static void rf_2a4m1_jac_cmov(struct rf_2a4m1_jac *r, const struct rf_2a4m1_jac *a, uint32_t flag);
 static void rf_2a4m1_jac_double(struct rf_2a4m1_jac *out, const struct rf_2a4m1_jac *p);
@@ -190,6 +199,7 @@ static void rf_2a4m1_sha256_block(struct rf_2a4m1_sha256_ctx *c, const uint8_t *
 static void rf_2a4m1_sha256_sw_final(struct rf_2a4m1_sha256_ctx *c, uint8_t out[RF_2A4M1_SHA256_DIGEST_LEN]);
 static void rf_2a4m1_sha256_sw_init(struct rf_2a4m1_sha256_ctx *c);
 static void rf_2a4m1_sha256_sw_update(struct rf_2a4m1_sha256_ctx *c, const uint8_t *data, size_t len);
+static void rf_2a4m1_sub_bytes_bs16(uint8_t s[16]);
 
 static uint8_t rf_2a4m1_gf_mul(uint8_t a, uint8_t b)
 {
@@ -221,10 +231,118 @@ static uint8_t rf_2a4m1_sbox(uint8_t x)
 	return (uint8_t)(s ^ rf_2a4m1_rotl8(s, 1) ^ rf_2a4m1_rotl8(s, 2) ^ rf_2a4m1_rotl8(s, 3) ^ rf_2a4m1_rotl8(s, 4) ^ 0x63);
 }
 
-static uint8_t rf_2a4m1_inv_sbox(uint8_t y)
+static inline void rf_2a4m1_bs16_pack(const uint8_t s[16], uint16_t b[8])
 {
-	uint8_t a = (uint8_t)(rf_2a4m1_rotl8(y, 1) ^ rf_2a4m1_rotl8(y, 3) ^ rf_2a4m1_rotl8(y, 6) ^ 0x05);
-	return rf_2a4m1_gf_inv(a);
+	for (int k = 0; k < 8; k++) {
+		uint16_t plane = 0;
+		for (int i = 0; i < 16; i++)
+			plane |= (uint16_t)(((s[i] >> k) & 1u) << i);
+		b[k] = plane;
+	}
+}
+
+static inline void rf_2a4m1_bs16_unpack(const uint16_t b[8], uint8_t s[16])
+{
+	for (int i = 0; i < 16; i++) {
+		uint8_t v = 0;
+		for (int k = 0; k < 8; k++)
+			v |= (uint8_t)(((b[k] >> i) & 1u) << k);
+		s[i] = v;
+	}
+}
+
+static inline void rf_2a4m1_bs16_gf_sq(const uint16_t a[8], uint16_t r[8])
+{
+	uint16_t a0 = a[0], a1 = a[1], a2 = a[2], a3 = a[3];
+	uint16_t a4 = a[4], a5 = a[5], a6 = a[6], a7 = a[7];
+
+	r[0] = (uint16_t)(a0 ^ a4 ^ a6);
+	r[1] = (uint16_t)(a4 ^ a6 ^ a7);
+	r[2] = (uint16_t)(a1 ^ a5);
+	r[3] = (uint16_t)(a4 ^ a5 ^ a6 ^ a7);
+	r[4] = (uint16_t)(a2 ^ a4 ^ a7);
+	r[5] = (uint16_t)(a5 ^ a6);
+	r[6] = (uint16_t)(a3 ^ a5);
+	r[7] = (uint16_t)(a6 ^ a7);
+}
+
+static void rf_2a4m1_bs16_gf_mul(const uint16_t a[8], const uint16_t b[8], uint16_t r[8])
+{
+	uint16_t t[8], p[8];
+	for (int k = 0; k < 8; k++) {
+		t[k] = a[k];
+		p[k] = 0;
+	}
+	for (int i = 0; i < 8; i++) {
+		uint16_t bi = b[i];
+		for (int k = 0; k < 8; k++)
+			p[k] ^= (uint16_t)(t[k] & bi);
+		if (i < 7) {
+			uint16_t hi = t[7];
+			t[7] = t[6];
+			t[6] = t[5];
+			t[5] = t[4];
+			t[4] = (uint16_t)(t[3] ^ hi);
+			t[3] = (uint16_t)(t[2] ^ hi);
+			t[2] = t[1];
+			t[1] = (uint16_t)(t[0] ^ hi);
+			t[0] = hi;
+		}
+	}
+	for (int k = 0; k < 8; k++)
+		r[k] = p[k];
+}
+
+static void rf_2a4m1_bs16_gf_inv(const uint16_t x[8], uint16_t out[8])
+{
+	uint16_t x2[8], x3[8], x6[8], x12[8], x15[8];
+	uint16_t x30[8], x60[8], x120[8], x240[8], x252[8];
+
+	rf_2a4m1_bs16_gf_sq(x, x2);
+	rf_2a4m1_bs16_gf_mul(x2, x, x3);
+	rf_2a4m1_bs16_gf_sq(x3, x6);
+	rf_2a4m1_bs16_gf_sq(x6, x12);
+	rf_2a4m1_bs16_gf_mul(x12, x3, x15);
+	rf_2a4m1_bs16_gf_sq(x15, x30);
+	rf_2a4m1_bs16_gf_sq(x30, x60);
+	rf_2a4m1_bs16_gf_sq(x60, x120);
+	rf_2a4m1_bs16_gf_sq(x120, x240);
+	rf_2a4m1_bs16_gf_mul(x240, x12, x252);
+	rf_2a4m1_bs16_gf_mul(x252, x2, out);
+}
+
+static void rf_2a4m1_sub_bytes_bs16(uint8_t s[16])
+{
+	uint16_t b[8], inv[8], o[8];
+
+	rf_2a4m1_bs16_pack(s, b);
+	rf_2a4m1_bs16_gf_inv(b, inv);
+	o[0] = (uint16_t)(inv[0] ^ inv[7] ^ inv[6] ^ inv[5] ^ inv[4] ^ 0xffffu);
+	o[1] = (uint16_t)(inv[1] ^ inv[0] ^ inv[7] ^ inv[6] ^ inv[5] ^ 0xffffu);
+	o[2] = (uint16_t)(inv[2] ^ inv[1] ^ inv[0] ^ inv[7] ^ inv[6]);
+	o[3] = (uint16_t)(inv[3] ^ inv[2] ^ inv[1] ^ inv[0] ^ inv[7]);
+	o[4] = (uint16_t)(inv[4] ^ inv[3] ^ inv[2] ^ inv[1] ^ inv[0]);
+	o[5] = (uint16_t)(inv[5] ^ inv[4] ^ inv[3] ^ inv[2] ^ inv[1] ^ 0xffffu);
+	o[6] = (uint16_t)(inv[6] ^ inv[5] ^ inv[4] ^ inv[3] ^ inv[2] ^ 0xffffu);
+	o[7] = (uint16_t)(inv[7] ^ inv[6] ^ inv[5] ^ inv[4] ^ inv[3]);
+	rf_2a4m1_bs16_unpack(o, s);
+}
+
+static void rf_2a4m1_inv_sub_bytes_bs16(uint8_t s[16])
+{
+	uint16_t y[8], a[8], o[8];
+
+	rf_2a4m1_bs16_pack(s, y);
+	a[0] = (uint16_t)(y[7] ^ y[5] ^ y[2] ^ 0xffffu);
+	a[1] = (uint16_t)(y[0] ^ y[6] ^ y[3]);
+	a[2] = (uint16_t)(y[1] ^ y[7] ^ y[4] ^ 0xffffu);
+	a[3] = (uint16_t)(y[2] ^ y[0] ^ y[5]);
+	a[4] = (uint16_t)(y[3] ^ y[1] ^ y[6]);
+	a[5] = (uint16_t)(y[4] ^ y[2] ^ y[7]);
+	a[6] = (uint16_t)(y[5] ^ y[3] ^ y[0]);
+	a[7] = (uint16_t)(y[6] ^ y[4] ^ y[1]);
+	rf_2a4m1_bs16_gf_inv(a, o);
+	rf_2a4m1_bs16_unpack(o, s);
 }
 
 static const uint8_t RF_2A4M1_RCON[10] = {
@@ -252,6 +370,23 @@ void rf_2a4m1_aes128_init(struct rf_2a4m1_aes128_ctx *c, const uint8_t rf_2a4m1_
 
 static uint8_t rf_2a4m1_xtime(uint8_t x) { return (uint8_t)((x << 1) ^ ((x >> 7) * 0x1b)); }
 
+static void rf_2a4m1_inv_mix_columns(uint8_t s[16])
+{
+	for (int col = 0; col < 4; col++) {
+		uint8_t *p = &s[4 * col];
+		uint8_t a0 = p[0], a1 = p[1], a2 = p[2], a3 = p[3];
+		uint8_t t = (uint8_t)(a0 ^ a1 ^ a2 ^ a3);
+		uint8_t rf_2a4m1_u = rf_2a4m1_xtime(rf_2a4m1_xtime((uint8_t)(a0 ^ a2)));
+		uint8_t v = rf_2a4m1_xtime(rf_2a4m1_xtime((uint8_t)(a1 ^ a3)));
+		uint8_t w = rf_2a4m1_xtime((uint8_t)(rf_2a4m1_u ^ v));
+
+		p[0] = (uint8_t)(a0 ^ t ^ w ^ rf_2a4m1_u ^ rf_2a4m1_xtime((uint8_t)(a0 ^ a1)));
+		p[1] = (uint8_t)(a1 ^ t ^ w ^ v ^ rf_2a4m1_xtime((uint8_t)(a1 ^ a2)));
+		p[2] = (uint8_t)(a2 ^ t ^ w ^ rf_2a4m1_u ^ rf_2a4m1_xtime((uint8_t)(a2 ^ a3)));
+		p[3] = (uint8_t)(a3 ^ t ^ w ^ v ^ rf_2a4m1_xtime((uint8_t)(a3 ^ a0)));
+	}
+}
+
 static void rf_2a4m1_add_round_key(uint8_t s[16], const uint32_t *rk)
 {
 	for (int c = 0; c < 4; c++)
@@ -266,9 +401,8 @@ void rf_2a4m1_aes128_encrypt_block_soft(const struct rf_2a4m1_aes128_ctx *c,
 	memcpy(s, in, 16);
 	rf_2a4m1_add_round_key(s, &c->rk[0]);
 	for (int round = 1; round <= 10; round++) {
-		/* SubBytes */
-		for (int i = 0; i < 16; i++)
-			s[i] = rf_2a4m1_sbox(s[i]);
+		/* SubBytes (16-lane constant-time bitsliced) */
+		rf_2a4m1_sub_bytes_bs16(s);
 		/* ShiftRows (row r shifts left by r; state[4c+r]) */
 		uint8_t t[16];
 		for (int col = 0; col < 4; col++)
@@ -304,21 +438,12 @@ void rf_2a4m1_aes128_decrypt_block_soft(const struct rf_2a4m1_aes128_ctx *c,
 			for (int r = 0; r < 4; r++)
 				t[4 * col + r] = s[4 * ((col - r) & 3) + r];
 		memcpy(s, t, 16);
-		/* InvSubBytes */
-		for (int i = 0; i < 16; i++)
-			s[i] = rf_2a4m1_inv_sbox(s[i]);
+		/* InvSubBytes (16-lane constant-time bitsliced) */
+		rf_2a4m1_inv_sub_bytes_bs16(s);
 		rf_2a4m1_add_round_key(s, &c->rk[4 * round]);
 		/* InvMixColumns (skip on the final decrypt round, round 0) */
-		if (round != 0) {
-			for (int col = 0; col < 4; col++) {
-				uint8_t *p = &s[4 * col];
-				uint8_t a0 = p[0], a1 = p[1], a2 = p[2], a3 = p[3];
-				p[0] = (uint8_t)(rf_2a4m1_gf_mul(a0, 14) ^ rf_2a4m1_gf_mul(a1, 11) ^ rf_2a4m1_gf_mul(a2, 13) ^ rf_2a4m1_gf_mul(a3, 9));
-				p[1] = (uint8_t)(rf_2a4m1_gf_mul(a0, 9) ^ rf_2a4m1_gf_mul(a1, 14) ^ rf_2a4m1_gf_mul(a2, 11) ^ rf_2a4m1_gf_mul(a3, 13));
-				p[2] = (uint8_t)(rf_2a4m1_gf_mul(a0, 13) ^ rf_2a4m1_gf_mul(a1, 9) ^ rf_2a4m1_gf_mul(a2, 14) ^ rf_2a4m1_gf_mul(a3, 11));
-				p[3] = (uint8_t)(rf_2a4m1_gf_mul(a0, 11) ^ rf_2a4m1_gf_mul(a1, 13) ^ rf_2a4m1_gf_mul(a2, 9) ^ rf_2a4m1_gf_mul(a3, 14));
-			}
-		}
+		if (round != 0)
+			rf_2a4m1_inv_mix_columns(s);
 	}
 	memcpy(out, s, 16);
 }
@@ -330,9 +455,8 @@ static void rf_2a4m1_aes_encrypt_rounds(const uint32_t *rk, int nr,
 	memcpy(s, in, 16);
 	rf_2a4m1_add_round_key(s, &rk[0]);
 	for (int round = 1; round <= nr; round++) {
-		/* SubBytes */
-		for (int i = 0; i < 16; i++)
-			s[i] = rf_2a4m1_sbox(s[i]);
+		/* SubBytes (16-lane constant-time bitsliced) */
+		rf_2a4m1_sub_bytes_bs16(s);
 		/* ShiftRows */
 		uint8_t t[16];
 		for (int col = 0; col < 4; col++)
@@ -2176,50 +2300,49 @@ void rf_2a4m1_p256_scalar_add_n(const uint8_t a[32], const uint8_t b[32], uint8_
 
 bool rf_2a4m1_p256_sswu(const uint8_t u_be[32], uint8_t out[64])
 {
-	rf_2a4m1_fe rf_2a4m1_u, um, A, Z, rf_2a4m1_zero, three, ten;
+	/* Reuse scratch fe locals (10 arrays instead of 35) so KASAN builds stay well
+	 * below CONFIG_FRAME_WARN=2048 and firmware stacks stay compact. */
+	rf_2a4m1_fe rf_2a4m1_u, A, Z, rf_2a4m1_zero, Zu2, x1, gx1, x2, gx2, t1;
+	uint32_t u_lsb;
+
 	rf_2a4m1_be_to_fe(rf_2a4m1_u, u_be);
 	if (rf_2a4m1_u256_cmp(rf_2a4m1_u, RF_2A4M1_P256_P) >= 0)
 		return false;
-	rf_2a4m1_fe_to_mont(um, rf_2a4m1_u);
+	u_lsb = rf_2a4m1_u[0] & 1u;
+	rf_2a4m1_fe_to_mont(t1, rf_2a4m1_u);                                                   /* t1 = um */
 	rf_2a4m1_fe_zero(rf_2a4m1_zero);
-	rf_2a4m1_fe_add(three, RF_2A4M1_MONT_ONE, RF_2A4M1_MONT_ONE); rf_2a4m1_fe_add(three, three, RF_2A4M1_MONT_ONE);   /* 3 */
-	rf_2a4m1_fe_sub(A, rf_2a4m1_zero, three);                                              /* A = -3 */
-	rf_2a4m1_fe_add(ten, three, three); rf_2a4m1_fe_add(ten, ten, three); rf_2a4m1_fe_add(ten, ten, RF_2A4M1_MONT_ONE); /* 10 */
-	rf_2a4m1_fe_sub(Z, rf_2a4m1_zero, ten);                                               /* Z = -10 */
+	rf_2a4m1_fe_add(rf_2a4m1_u, RF_2A4M1_MONT_ONE, RF_2A4M1_MONT_ONE); rf_2a4m1_fe_add(rf_2a4m1_u, rf_2a4m1_u, RF_2A4M1_MONT_ONE);               /* u = 3 */
+	rf_2a4m1_fe_sub(A, rf_2a4m1_zero, rf_2a4m1_u);                                                  /* A = -3 */
+	rf_2a4m1_fe_add(x1, rf_2a4m1_u, rf_2a4m1_u); rf_2a4m1_fe_add(x1, x1, rf_2a4m1_u); rf_2a4m1_fe_add(x1, x1, RF_2A4M1_MONT_ONE);       /* x1 = 10 */
+	rf_2a4m1_fe_sub(Z, rf_2a4m1_zero, x1);                                                 /* Z = -10 */
 
-	rf_2a4m1_fe u2, u4, Zu2, Z2u4, denom, tv1;
-	rf_2a4m1_fe_sqr(u2, um);
-	rf_2a4m1_fe_sqr(u4, u2);
-	rf_2a4m1_fe_mul(Zu2, Z, u2);
-	rf_2a4m1_fe_mul(Z2u4, Z, Z); rf_2a4m1_fe_mul(Z2u4, Z2u4, u4);
-	rf_2a4m1_fe_add(denom, Z2u4, Zu2);
-	rf_2a4m1_fe_inv(tv1, denom);                 /* inv0: 0 -> 0 */
+	rf_2a4m1_fe_sqr(rf_2a4m1_u, t1);                                                       /* u = u2 */
+	rf_2a4m1_fe_sqr(t1, rf_2a4m1_u);                                                       /* t1 = u4 */
+	rf_2a4m1_fe_mul(Zu2, Z, rf_2a4m1_u);                                                   /* Zu2 = Z*u2 */
+	rf_2a4m1_fe_mul(rf_2a4m1_u, Z, Z); rf_2a4m1_fe_mul(rf_2a4m1_u, rf_2a4m1_u, t1);                                   /* u = Z^2*u4 */
+	rf_2a4m1_fe_add(t1, rf_2a4m1_u, Zu2);                                                  /* t1 = denom */
+	rf_2a4m1_fe_inv(rf_2a4m1_u, t1);                                                       /* u = tv1 = inv0(denom) */
 
-	rf_2a4m1_fe x1;
-	if (rf_2a4m1_fe_is_zero(tv1)) {              /* denom == 0 -> x1 = B / (Z*A) */
-		rf_2a4m1_fe za, iza;
-		rf_2a4m1_fe_mul(za, Z, A);
-		rf_2a4m1_fe_inv(iza, za);
-		rf_2a4m1_fe_mul(x1, RF_2A4M1_MONT_B, iza);
+	if (rf_2a4m1_fe_is_zero(rf_2a4m1_u)) {               /* denom == 0 -> x1 = B / (Z*A) */
+		rf_2a4m1_fe_mul(t1, Z, A);
+		rf_2a4m1_fe_inv(gx1, t1);
+		rf_2a4m1_fe_mul(x1, RF_2A4M1_MONT_B, gx1);
 	} else {
-		rf_2a4m1_fe negB, iA, nBiA, onep;
-		rf_2a4m1_fe_sub(negB, rf_2a4m1_zero, RF_2A4M1_MONT_B);
-		rf_2a4m1_fe_inv(iA, A);
-		rf_2a4m1_fe_mul(nBiA, negB, iA);         /* -B/A */
-		rf_2a4m1_fe_add(onep, RF_2A4M1_MONT_ONE, tv1);    /* 1 + tv1 */
-		rf_2a4m1_fe_mul(x1, nBiA, onep);
+		rf_2a4m1_fe_sub(t1, rf_2a4m1_zero, RF_2A4M1_MONT_B);      /* -B */
+		rf_2a4m1_fe_inv(gx1, A);                /* 1/A */
+		rf_2a4m1_fe_mul(x2, t1, gx1);           /* -B/A */
+		rf_2a4m1_fe_add(t1, RF_2A4M1_MONT_ONE, rf_2a4m1_u);       /* 1 + tv1 */
+		rf_2a4m1_fe_mul(x1, x2, t1);            /* (-B/A)*(1 + tv1) */
 	}
 
-	rf_2a4m1_fe gx1, x1sq, x1cu, Ax1;
-	rf_2a4m1_fe_sqr(x1sq, x1); rf_2a4m1_fe_mul(x1cu, x1sq, x1);
-	rf_2a4m1_fe_mul(Ax1, A, x1);
-	rf_2a4m1_fe_add(gx1, x1cu, Ax1); rf_2a4m1_fe_add(gx1, gx1, RF_2A4M1_MONT_B);
+	rf_2a4m1_fe_sqr(rf_2a4m1_u, x1); rf_2a4m1_fe_mul(t1, rf_2a4m1_u, x1);                                    /* t1 = x1^3 */
+	rf_2a4m1_fe_mul(rf_2a4m1_u, A, x1);                                                    /* u = A*x1 */
+	rf_2a4m1_fe_add(gx1, t1, rf_2a4m1_u); rf_2a4m1_fe_add(gx1, gx1, RF_2A4M1_MONT_B);
 
-	rf_2a4m1_fe x2, gx2, x2sq, x2cu, Ax2;
 	rf_2a4m1_fe_mul(x2, Zu2, x1);
-	rf_2a4m1_fe_sqr(x2sq, x2); rf_2a4m1_fe_mul(x2cu, x2sq, x2);
-	rf_2a4m1_fe_mul(Ax2, A, x2);
-	rf_2a4m1_fe_add(gx2, x2cu, Ax2); rf_2a4m1_fe_add(gx2, gx2, RF_2A4M1_MONT_B);
+	rf_2a4m1_fe_sqr(rf_2a4m1_u, x2); rf_2a4m1_fe_mul(t1, rf_2a4m1_u, x2);                                    /* t1 = x2^3 */
+	rf_2a4m1_fe_mul(rf_2a4m1_u, A, x2);                                                    /* u = A*x2 */
+	rf_2a4m1_fe_add(gx2, t1, rf_2a4m1_u); rf_2a4m1_fe_add(gx2, gx2, RF_2A4M1_MONT_B);
 
 	/* BRANCHLESS candidate selection and sign fix. Both conditionals here selected on
 	 * PASSWORD-DERIVED data, on the PWE path the core SME hardcodes -- H2E exists precisely to
@@ -2231,21 +2354,18 @@ bool rf_2a4m1_p256_sswu(const uint8_t u_be[32], uint8_t out[64])
 	 * fe_sqrt calls: same cost as before (fe_is_square already spends an fe_pow, fe_sqrt another),
 	 * no data-dependent control flow. The sign fix computes the negation unconditionally and
 	 * cmov-selects it. */
-	rf_2a4m1_fe x, y, gx;
 	uint32_t sq = rf_2a4m1_fe_is_square(gx1) ? 1u : 0u;
-	rf_2a4m1_fe_set(x,  x2);   rf_2a4m1_fe_cmov(x,  x1,  sq);
-	rf_2a4m1_fe_set(gx, gx2);  rf_2a4m1_fe_cmov(gx, gx1, sq);
-	rf_2a4m1_fe_sqrt(y, gx);
+	rf_2a4m1_fe_cmov(x2,  x1,  sq);                                               /* x2  = x */
+	rf_2a4m1_fe_cmov(gx2, gx1, sq);                                               /* gx2 = gx */
+	rf_2a4m1_fe_sqrt(rf_2a4m1_u, gx2);                                                     /* u   = y */
 
-	rf_2a4m1_fe ny;
-	rf_2a4m1_fe_sub(ny, rf_2a4m1_zero, y);                    /* always computed */
-	uint32_t neg = ((int)(rf_2a4m1_u[0] & 1u) != rf_2a4m1_fe_sgn0(y)) ? 1u : 0u;   /* sgn0(u): NORMAL-domain u LSB */
-	rf_2a4m1_fe_cmov(y, ny, neg);
-	rf_2a4m1_fe xn, yn;
-	rf_2a4m1_fe_from_mont(xn, x);
-	rf_2a4m1_fe_from_mont(yn, y);
-	rf_2a4m1_fe_to_be(out, xn);
-	rf_2a4m1_fe_to_be(out + 32, yn);
+	rf_2a4m1_fe_sub(t1, rf_2a4m1_zero, rf_2a4m1_u);                                                 /* t1  = -y (always computed) */
+	uint32_t neg = ((int)u_lsb != rf_2a4m1_fe_sgn0(rf_2a4m1_u)) ? 1u : 0u;                 /* sgn0(u): NORMAL-domain u LSB */
+	rf_2a4m1_fe_cmov(rf_2a4m1_u, t1, neg);
+	rf_2a4m1_fe_from_mont(t1, x2);
+	rf_2a4m1_fe_to_be(out, t1);
+	rf_2a4m1_fe_from_mont(t1, rf_2a4m1_u);
+	rf_2a4m1_fe_to_be(out + 32, t1);
 	return true;
 }
 
@@ -2311,48 +2431,88 @@ bool rf_2a4m1_p256_reduce_mod_p(const uint8_t *in, size_t in_len, uint8_t out[32
 	return true;
 }
 
-static void rf_2a4m1_gf_mult(uint8_t out[16], const uint8_t a[16], const uint8_t b[16])
+static inline uint64_t rf_2a4m1_gcmp_be64(const uint8_t p[8])
 {
-	uint8_t z[16], v[16];
-	memset(z, 0, 16);
-	memcpy(v, b, 16);
-	/* BRANCHLESS. Both conditionals here used to be real branches on secret-derived data: the bit
-	 * test selects on `a`, and the reduction tests the bit falling out of `v` -- and `v` starts as
-	 * `b`, which at every ghash_blocks() call site is the hash subkey H. A branch on H's bits is a
-	 * timing signal on the MANDATORY cipher for WPA3 6 GHz. Both are now mask-selects: the mask is
-	 * 0x00 or 0xff and the same work happens either way. */
-	for (int i = 0; i < 128; i++) {
-		/* bit i of a, MSB-first within each octet -> 0x00 / 0xff */
-		uint8_t abit = (uint8_t)((a[i >> 3] >> (7 - (i & 7))) & 1);
-		uint8_t amask = (uint8_t)(0u - (unsigned)abit);
-		for (int j = 0; j < 16; j++)
-			z[j] ^= (uint8_t)(v[j] & amask);
-		/* v >>= 1 across the 128-bit big-endian value, reduce if the LSB fell off.
-		 * `lsb` is captured BEFORE the shift, as it always was. */
-		uint8_t lsb   = (uint8_t)(v[15] & 1);
-		uint8_t lmask = (uint8_t)(0u - (unsigned)lsb);
-		for (int j = 15; j > 0; j--)
-			v[j] = (uint8_t)((v[j] >> 1) | (v[j - 1] << 7));
-		v[0] >>= 1;
-		v[0] ^= (uint8_t)(0xe1u & lmask);
-	}
-	memcpy(out, z, 16);
+	return ((uint64_t)p[0] << 56) | ((uint64_t)p[1] << 48) |
+	       ((uint64_t)p[2] << 40) | ((uint64_t)p[3] << 32) |
+	       ((uint64_t)p[4] << 24) | ((uint64_t)p[5] << 16) |
+	       ((uint64_t)p[6] << 8)  |  (uint64_t)p[7];
 }
 
-static void rf_2a4m1_ghash_blocks(uint8_t y[16], const uint8_t h[16],
+static inline void rf_2a4m1_gcmp_put_be64(uint8_t p[8], uint64_t v)
+{
+	p[0] = (uint8_t)(v >> 56); p[1] = (uint8_t)(v >> 48);
+	p[2] = (uint8_t)(v >> 40); p[3] = (uint8_t)(v >> 32);
+	p[4] = (uint8_t)(v >> 24); p[5] = (uint8_t)(v >> 16);
+	p[6] = (uint8_t)(v >> 8);  p[7] = (uint8_t)v;
+}
+
+static void rf_2a4m1_ghash_init_table(const uint8_t h[16], uint64_t th[16], uint64_t tl[16])
+{
+	th[0] = 0;
+	tl[0] = 0;
+	th[8] = rf_2a4m1_gcmp_be64(h);
+	tl[8] = rf_2a4m1_gcmp_be64(h + 8);
+	for (unsigned i = 4; i >= 1; i >>= 1) {
+		uint64_t ph = th[i << 1], pl = tl[i << 1];
+		uint64_t lmask = 0ULL - (pl & 1ULL);
+		tl[i] = (pl >> 1) | (ph << 63);
+		th[i] = (ph >> 1) ^ (0xe100000000000000ULL & lmask);
+	}
+	for (unsigned i = 2; i < 16; i <<= 1) {
+		for (unsigned j = 1; j < i; j++) {
+			th[i + j] = th[i] ^ th[j];
+			tl[i + j] = tl[i] ^ tl[j];
+		}
+	}
+}
+
+static void rf_2a4m1_gf_mult_table(uint8_t y[16], const uint64_t th[16], const uint64_t tl[16])
+{
+	uint64_t zh = 0, zl = 0;
+
+	for (int i = 15; i >= 0; i--) {
+		uint8_t byte = y[i];
+		for (int half = 0; half < 2; half++) {
+			uint64_t nib = (uint64_t)(half == 0 ? (byte & 0x0fu) : (byte >> 4));
+			uint64_t rem = zl & 0x0fULL;
+			uint64_t red =
+				(0xe100000000000000ULL & (0ULL - ((rem >> 3) & 1ULL))) ^
+				(0x7080000000000000ULL & (0ULL - ((rem >> 2) & 1ULL))) ^
+				(0x3840000000000000ULL & (0ULL - ((rem >> 1) & 1ULL))) ^
+				(0x1c20000000000000ULL & (0ULL - (rem & 1ULL)));
+			zl = (zl >> 4) | (zh << 60);
+			zh = (zh >> 4) ^ red;
+
+			uint64_t mh = 0, ml = 0;
+			for (uint64_t k = 1; k < 16; k++) {
+				uint64_t diff = k ^ nib;
+				uint64_t eq = ((diff | (0ULL - diff)) >> 63) - 1ULL;
+				mh ^= th[k] & eq;
+				ml ^= tl[k] & eq;
+			}
+			zh ^= mh;
+			zl ^= ml;
+		}
+	}
+	rf_2a4m1_gcmp_put_be64(y, zh);
+	rf_2a4m1_gcmp_put_be64(y + 8, zl);
+}
+
+static void rf_2a4m1_ghash_blocks(uint8_t y[16], const uint64_t th[16], const uint64_t tl[16],
                          const uint8_t *data, size_t len)
 {
 	size_t full = len / 16;
 	for (size_t b = 0; b < full; b++) {
 		for (int j = 0; j < 16; j++)
 			y[j] ^= data[b * 16 + j];
-		rf_2a4m1_gf_mult(y, y, h);
+		rf_2a4m1_gf_mult_table(y, th, tl);
 	}
 	size_t rem = len - full * 16;
 	if (rem) {
 		for (size_t j = 0; j < rem; j++)
 			y[j] ^= data[full * 16 + j];
-		rf_2a4m1_gf_mult(y, y, h);
+		rf_2a4m1_gf_mult_table(y, th, tl);
 	}
 }
 
@@ -2360,19 +2520,24 @@ static void rf_2a4m1_gcm_ghash(const uint8_t h[16],
                       const uint8_t *aad, size_t aad_len,
                       const uint8_t *ct, size_t ct_len, uint8_t out[16])
 {
+	uint64_t th[16], tl[16];
 	uint8_t y[16];
+
+	rf_2a4m1_ghash_init_table(h, th, tl);
 	memset(y, 0, 16);
-	rf_2a4m1_ghash_blocks(y, h, aad, aad_len);
-	rf_2a4m1_ghash_blocks(y, h, ct, ct_len);
+	rf_2a4m1_ghash_blocks(y, th, tl, aad, aad_len);
+	rf_2a4m1_ghash_blocks(y, th, tl, ct, ct_len);
 
 	uint8_t lb[16];
 	uint64_t abits = (uint64_t)aad_len * 8, cbits = (uint64_t)ct_len * 8;
-	for (int i = 0; i < 8; i++) lb[i]     = (uint8_t)(abits >> (56 - 8 * i));
-	for (int i = 0; i < 8; i++) lb[8 + i] = (uint8_t)(cbits >> (56 - 8 * i));
+	rf_2a4m1_gcmp_put_be64(lb, abits);
+	rf_2a4m1_gcmp_put_be64(lb + 8, cbits);
 	for (int j = 0; j < 16; j++)
 		y[j] ^= lb[j];
-	rf_2a4m1_gf_mult(y, y, h);
+	rf_2a4m1_gf_mult_table(y, th, tl);
 	memcpy(out, y, 16);
+	rf_2a4m1_crypto_wipe(th, sizeof th);
+	rf_2a4m1_crypto_wipe(tl, sizeof tl);
 }
 
 static void rf_2a4m1_inc32(uint8_t ctr[16])
@@ -2522,6 +2687,7 @@ void rf_2a4m1_gcm_gmac_vec(const uint8_t *rf_2a4m1_key, size_t key_len, const ui
                   uint8_t tag[16])
 {
 	struct rf_2a4m1_gcm_cipher bc;
+	uint64_t th[16], tl[16];
 	uint8_t h[16], j0[16], y[16], ekj0[16];
 	size_t fill = 0;
 	uint64_t bits = 0;
@@ -2529,6 +2695,7 @@ void rf_2a4m1_gcm_gmac_vec(const uint8_t *rf_2a4m1_key, size_t key_len, const ui
 	rf_2a4m1_gcm_cipher_init(&bc, rf_2a4m1_key, key_len);
 	memset(h, 0, 16);
 	rf_2a4m1_gcm_cipher_enc(&bc, h, h);                 /* H = E_K(0^128) */
+	rf_2a4m1_ghash_init_table(h, th, tl);
 
 	/* GHASH over the pieces as one string; only its end is padded with zeros. */
 	memset(y, 0, 16);
@@ -2537,16 +2704,16 @@ void rf_2a4m1_gcm_gmac_vec(const uint8_t *rf_2a4m1_key, size_t key_len, const ui
 		for (size_t i = 0; i < seg_len[s]; i++) {
 			y[fill++] ^= seg[s][i];
 			if (fill == 16) {
-				rf_2a4m1_gf_mult(y, y, h);
+				rf_2a4m1_gf_mult_table(y, th, tl);
 				fill = 0;
 			}
 		}
 	}
 	if (fill)
-		rf_2a4m1_gf_mult(y, y, h);
+		rf_2a4m1_gf_mult_table(y, th, tl);
 	for (int i = 0; i < 8; i++)                /* [len(AAD)]_64 ‖ [0]_64 */
 		y[i] ^= (uint8_t)(bits >> (56 - 8 * i));
-	rf_2a4m1_gf_mult(y, y, h);
+	rf_2a4m1_gf_mult_table(y, th, tl);
 
 	rf_2a4m1_gcm_j0(iv, j0);
 	rf_2a4m1_gcm_cipher_enc(&bc, j0, ekj0);
@@ -2554,6 +2721,8 @@ void rf_2a4m1_gcm_gmac_vec(const uint8_t *rf_2a4m1_key, size_t key_len, const ui
 		tag[i] = (uint8_t)(y[i] ^ ekj0[i]);
 
 	rf_2a4m1_crypto_wipe(&bc, sizeof bc);
+	rf_2a4m1_crypto_wipe(th, sizeof th);
+	rf_2a4m1_crypto_wipe(tl, sizeof tl);
 	rf_2a4m1_crypto_wipe(h, sizeof h);
 	rf_2a4m1_crypto_wipe(y, sizeof y);
 	rf_2a4m1_crypto_wipe(ekj0, sizeof ekj0);

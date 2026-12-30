@@ -76,8 +76,15 @@ struct dentry;
 #define RF_2A4M1_SCAN_PROBE_MAX	(24 + 2 + IEEE80211_MAX_SSID_LEN + 2 + 8 + \
 				 RF_2A4M1_SCAN_IE_MAX)
 
-/* RX URB ring depth (bulk-IN pipeline). */
-#define RF_2A4M1_RX_URBS	4
+/* RX URB ring depth (bulk-IN pipeline, matches mainline mt7601u). */
+#define RF_2A4M1_RX_URBS	16
+#define RF_2A4M1_RX_UP_BATCH	64	/* frames handed to NAPI at once */
+#define RF_2A4M1_RX_CCMP_SCRATCH_SZ 4096 /* pre-allocated RX CCMP decrypt scratch */
+/* TX URB in-flight watermarks for netdev queue backpressure. */
+#define RF_2A4M1_TX_INFLIGHT_HI	64
+#define RF_2A4M1_TX_INFLIGHT_LO	32
+/* TXWI pktid for encrypted data frames (shared between usb.c TXS and ethtool). */
+#define RF_2A4M1_PID_ENCRYPTED	2
 /*
  * One bulk-IN buffer must hold a WHOLE aggregate, not one frame: the chip is
  * programmed to pack up to MT_USB_AGGR_SIZE_LIMIT (28) * 1024 B into a single
@@ -338,6 +345,24 @@ struct rf_2a4m1_dev {
 	 */
 	struct sk_buff_head	rx_queue;
 	struct work_struct	rx_work;
+	struct sk_buff_head	rx_up;		/* decrypted frames awaiting NAPI flush */
+	struct sk_buff_head	napi_queue;	/* frames draining in NAPI poll (GRO) */
+	struct napi_struct	napi;
+	bool			napi_started;
+	u8			*rx_ccmp_scratch;
+	unsigned int		rx_ccmp_scratch_sz;
+	/* Recipient A-MPDU Block Ack reorder payload store (8 TIDs x 64 SN slots),
+	 * guarded by sme_lock. The core owns the scoreboard; the glue holds skbs. */
+#define RF_2A4M1_BA_TIDS	8
+#define RF_2A4M1_BA_HOLD	64
+#define RF_2A4M1_BA_TIMEOUT_MS	100
+	struct sk_buff		*ba_hold[RF_2A4M1_BA_TIDS][RF_2A4M1_BA_HOLD];
+	unsigned long		ba_hold_at[RF_2A4M1_BA_TIDS][RF_2A4M1_BA_HOLD];
+	struct delayed_work	ba_ro_work;
+	atomic_t		rx_ba_in;
+	atomic_t		rx_ba_dup;
+	atomic_t		rx_ba_timeout;
+	atomic_t		rx_ba_evict;
 
 	rf_2a4m1_mac_addr	macaddr;
 
@@ -641,6 +666,8 @@ struct rf_2a4m1_dev {
 	struct ieee80211_channel *connect_chan;
 	bool			ps_enabled;
 	int			ps_timeout;
+	bool			tx_power_limited;
+	int			tx_power_limit_dbm;
 
 	/*
 	 * Scan (cfg80211 .scan): a glue-driven channel-hop sweep TXes
@@ -879,6 +906,8 @@ struct rf_2a4m1_dev {
 	atomic_t		tx_bulk_done;	/* data-EP completion status 0 */
 	atomic_t		tx_bulk_err;	/* data-EP completion status != 0 */
 	atomic_t		tx_bulk_last_status;
+	atomic_t		tx_inflight;	/* currently in-flight async TX URBs */
+	atomic_t		tx_q_stops;	/* netif_stop_queue() backpressure events */
 
 	/*
 	 * HW CCMP data plane. Once the 4-way completes, the pairwise TK is
@@ -957,8 +986,13 @@ struct rf_2a4m1_dev {
 	u16			peer_rx_bw_mhz;		/* 20 or 40 */
 	bool			peer_rx_sgi;		/* short guard interval */
 	bool			peer_txrate_valid;	/* drained a data TX-status report */
+	struct rf_2a4m1_ht_rc	tx_rc;			/* adaptive HT MCS0-7 TX rate ctrl (link_lock) */
 	u16			peer_tx_rate_word;	/* last MT_RATE word, data class */
 	unsigned long		connected_jiffies;	/* set when the 4-way completes */
+
+	/* PMKSA cache for cfg80211 .set_pmksa / .del_pmksa / .flush_pmksa. */
+	struct mutex		pmksa_lock;
+	struct rf_2a4m1_pmksa_cache pmksa;
 };
 
 /*
@@ -1012,8 +1046,14 @@ void rf_2a4m1_usb_rx_stop(struct rf_2a4m1_dev *dev);
  * the core's hal_start, so connect's RX delivery stays wired).
  */
 int rf_2a4m1_usb_rx_ensure(struct rf_2a4m1_dev *dev);
+void rf_2a4m1_napi_start(struct rf_2a4m1_dev *dev);
+void rf_2a4m1_napi_stop(struct rf_2a4m1_dev *dev);
+void rf_2a4m1_ba_hold_flush(struct rf_2a4m1_dev *dev);
 void rf_2a4m1_usb_quiesce(struct rf_2a4m1_dev *dev);
 void rf_2a4m1_usb_proc_exit(void);
+extern bool rf_2a4m1_rx_gro;
+extern bool rf_2a4m1_rx_ba_reorder;
+extern bool rf_2a4m1_tx_rate_adapt;
 
 /*
  * The FCE CPU-port ring state, printed read-only: `rxfce ring: why=… tx0=… tx1=… cmd=… frame=…

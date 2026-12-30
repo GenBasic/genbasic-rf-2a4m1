@@ -213,6 +213,68 @@ static void rf_2a4m1_reorder_release_front(struct rf_2a4m1_reorder_buf *rb)
 	}
 }
 
+uint16_t rf_2a4m1_ba_seq_sub(uint16_t a, uint16_t b) { return (uint16_t)((a - b) & 0xfff); }
+
+bool rf_2a4m1_ba_seq_before(uint16_t a, uint16_t b)
+{
+	uint16_t d = rf_2a4m1_ba_seq_sub(b, a);
+
+	return d != 0 && d < (SEQ_MOD / 2);
+}
+
+rf_2a4m1_s8021x_status rf_2a4m1_ba_reorder_rx(struct rf_2a4m1_reorder_buf *rb, uint16_t sn)
+{
+	if (!rb)
+		return RF_2A4M1_S8021X_ERR_INVAL;
+	sn = (uint16_t)(sn & 0x0fff);
+
+	/* Below the window (already delivered or too old): discard. */
+	if (rf_2a4m1_ba_seq_before(sn, rb->win_start))
+		return RF_2A4M1_S8021X_ERR_REJECTED;
+
+	uint16_t off = rf_2a4m1_ba_seq_sub(sn, rb->win_start);  /* 0-based distance ahead of WinStartB */
+
+	if (off < rb->win_size) {
+		/* Inside the window: buffer it (or drop a duplicate). */
+		if (rb->present[off])
+			return RF_2A4M1_S8021X_ERR_REJECTED;         /* duplicate */
+		rb->present[off] = true;
+		rb->sn[off]      = sn;
+		rf_2a4m1_reorder_release_front(rb);
+		return RF_2A4M1_S8021X_OK;
+	}
+
+	/* Ahead of the window: advance so that `sn` becomes the new WinEndB, forcing out
+	 * (delivering in order, skipping gaps) every MPDU that falls below the new WinStartB. */
+	uint16_t advance = (uint16_t)(off - rb->win_size + 1);
+	if (advance >= rb->win_size) {
+		/* The advance passes the ENTIRE window, so every slot is delivered-or-dropped and the
+		 * buffer ends empty. The incremental walk below would then spend (advance - win_size)
+		 * further iterations shuffling an already-empty buffer — and `off` can be up to 2048,
+		 * so one forged sequence number costs ~2048 * win_size slot moves. Do it directly in
+		 * O(win_size). This is a pure cost fix: the delivered SNs, their order, and the
+		 * resulting win_start are identical, because win_start + advance == sn - win_size + 1. */
+		for (uint16_t i = 0; i < rb->win_size; i++) {
+			if (rb->present[i] && rb->deliver)
+				rb->deliver(rb->ctx, (uint16_t)((rb->win_start + i) & 0x0fff));
+			rb->present[i] = false;
+			rb->sn[i]      = 0;
+		}
+		rb->win_start = (uint16_t)((sn - rb->win_size + 1) & 0x0fff);
+	} else {
+		for (uint16_t i = 0; i < advance; i++) {
+			if (rb->present[0] && rb->deliver)
+				rb->deliver(rb->ctx, rb->win_start);
+			rf_2a4m1_reorder_advance_one(rb);
+		}
+	}
+	/* `sn` now sits at the top slot (win_size - 1). */
+	rb->present[rb->win_size - 1] = true;
+	rb->sn[rb->win_size - 1]      = sn;
+	rf_2a4m1_reorder_release_front(rb);
+	return RF_2A4M1_S8021X_OK;
+}
+
 void rf_2a4m1_ba_reorder_release_hole(struct rf_2a4m1_reorder_buf *rb)
 {
 	if (!rb)
@@ -343,5 +405,30 @@ bool rf_2a4m1_ht_oper_parse(const uint8_t *body, uint8_t dlen, struct rf_2a4m1_h
 	memcpy(out->rf_2a4m1_info, body + RF_2A4M1_HTO_INFO, 5);
 	memcpy(out->basic_mcs_set, body + RF_2A4M1_HTO_BASIC_MCS, HT_MCS_SET_LEN);
 	return true;
+}
+
+void rf_2a4m1_ht_rc_init(struct rf_2a4m1_ht_rc *rc, uint8_t max_mcs)
+{
+	rc->max_mcs         = max_mcs;
+	rc->cur_mcs         = 0;             /* start at the most robust rate */
+	rc->consec_ok       = 0;
+	rc->probe_threshold = 5;
+}
+
+uint8_t rf_2a4m1_ht_rc_update(struct rf_2a4m1_ht_rc *rc, bool acked)
+{
+	if (acked) {
+		if (rc->consec_ok < 0xff)
+			rc->consec_ok++;
+		if (rc->consec_ok >= rc->probe_threshold && rc->cur_mcs < rc->max_mcs) {
+			rc->cur_mcs++;              /* probe one rate up */
+			rc->consec_ok = 0;
+		}
+	} else {
+		rc->consec_ok = 0;
+		if (rc->cur_mcs > 0)
+			rc->cur_mcs--;             /* back off one rate */
+	}
+	return rc->cur_mcs;
 }
 

@@ -23,6 +23,18 @@
 
 #include "rf-2a4m1.h"
 
+bool rf_2a4m1_rx_gro = true;
+module_param_named(rx_gro, rf_2a4m1_rx_gro, bool, 0444);
+MODULE_PARM_DESC(rx_gro, "merge received TCP segments via NAPI GRO (default Y)");
+
+bool rf_2a4m1_rx_ba_reorder = true;
+module_param_named(rx_ba_reorder, rf_2a4m1_rx_ba_reorder, bool, 0444);
+MODULE_PARM_DESC(rx_ba_reorder, "reorder received A-MPDU unicast QoS data frames under Block Ack (default Y)");
+
+bool rf_2a4m1_tx_rate_adapt = true;
+module_param_named(tx_rate_adapt, rf_2a4m1_tx_rate_adapt, bool, 0444);
+MODULE_PARM_DESC(tx_rate_adapt, "adapt unicast data TX rate across HT MCS0-7 from TX status (default Y)");
+
 /* ================================================================== */
 /* Platform seam consumed by the core (declared in the core   */
 /* header).  memcpy/memset resolve to the kernel's own; these three     */
@@ -55,11 +67,13 @@ static DEFINE_SPINLOCK(rf_2a4m1_crit_lock);
 static unsigned long rf_2a4m1_crit_flags;
 
 void rf_2a4m1_plat_crit_enter(void)
+	__acquires(&rf_2a4m1_crit_lock)
 {
 	spin_lock_irqsave(&rf_2a4m1_crit_lock, rf_2a4m1_crit_flags);
 }
 
 void rf_2a4m1_plat_crit_exit(void)
+	__releases(&rf_2a4m1_crit_lock)
 {
 	spin_unlock_irqrestore(&rf_2a4m1_crit_lock, rf_2a4m1_crit_flags);
 }
@@ -140,6 +154,8 @@ static int rf_2a4m1_probe(struct usb_interface *intf,
 	spin_lock_init(&dev->bss_frame_lock);
 	spin_lock_init(&dev->scan_lock);
 	spin_lock_init(&dev->link_lock);
+	mutex_init(&dev->pmksa_lock);
+	rf_2a4m1_pmksa_init(&dev->pmksa);
 	skb_queue_head_init(&dev->wifi_ack_q);
 	usb_set_intfdata(intf, dev);
 
@@ -276,6 +292,9 @@ static void rf_2a4m1_disconnect(struct usb_interface *intf)
 	usb_put_dev(dev->udev);
 	rf_2a4m1_ap_ps_unbind();
 	rf_2a4m1_stabip_unbind();
+	mutex_lock(&dev->pmksa_lock);
+	rf_2a4m1_pmksa_flush(&dev->pmksa);
+	mutex_unlock(&dev->pmksa_lock);
 	/* Session keys and the PMK live in it. Not kfree_sensitive(): that is 5.9+, the floor is 5.4. */
 	memzero_explicit(dev, sizeof(*dev));
 	kfree(dev);
