@@ -342,6 +342,7 @@ static int rf_2a4m1_reset_resume(struct usb_interface *intf)
 {
 	struct rf_2a4m1_dev *dev = usb_get_intfdata(intf);
 	const struct firmware *fw = NULL;
+	bool was_sta = false;
 	int ch, ret;
 
 	if (!dev || dev->state == RF_2A4M1_STATE_REMOVING)
@@ -372,9 +373,50 @@ static int rf_2a4m1_reset_resume(struct usb_interface *intf)
 		return ret;
 	}
 
-	dev->suspended = false;
+	/* Restore host-configured MAC, RX filter, TX power ceiling, RTS
+	 * threshold, AP EDCA params, and re-arm bulk-in RX URBs quiesced
+	 * during suspend. */
 	if (dev->ndev)
+		rf_2a4m1_usb_set_hw_mac(dev, dev->ndev->dev_addr);
+	rf_2a4m1_apply_rx_filter(dev, dev->ndev && dev->ndev->ieee80211_ptr &&
+				 dev->ndev->ieee80211_ptr->iftype ==
+				 NL80211_IFTYPE_MONITOR);
+	mutex_lock(&dev->txpwr_lock);
+	rf_2a4m1_usb_apply_tx_power_locked(dev);
+	mutex_unlock(&dev->txpwr_lock);
+	if (dev->rts_threshold && dev->rts_threshold != (u32)-1)
+		rf_2a4m1_usb_apply_rts_threshold(dev, dev->rts_threshold);
+	if (dev->ap_up && dev->hal.ops && dev->hal.ops->set_lower_mac)
+		dev->hal.ops->set_lower_mac(&dev->hal, &dev->ap_lmac);
+
+	/* USB power loss wiped chip WCID key/PN SRAM; never reuse old PNs.
+	 * Drop stale STA key state so userspace re-establishes fresh keys. */
+	mutex_lock(&dev->sme_lock);
+	if (dev->hw_key_installed || dev->sta_linked) {
+		was_sta = true;
+		dev->sta_linked = false;
+		dev->hw_key_installed = false;
+		dev->sme.ptk_installed = false;
+		dev->sme.data_key_valid = false;
+		memzero_explicit(dev->hw_tk, sizeof(dev->hw_tk));
+		memzero_explicit(dev->hw_gtk, sizeof(dev->hw_gtk));
+	}
+	mutex_unlock(&dev->sme_lock);
+
+	dev->suspended = false;
+	ret = rf_2a4m1_usb_rx_ensure(dev);
+	if (ret) {
+		dev_err(dev->dev,
+			"rf-2a4m1 reset_resume: rx re-arm failed (%d)\n", ret);
+		return ret;
+	}
+	if (dev->ndev) {
 		netif_device_attach(dev->ndev);
+		if (was_sta)
+			cfg80211_disconnected(dev->ndev,
+					      WLAN_REASON_DISASSOC_DUE_TO_INACTIVITY,
+					      NULL, 0, true, GFP_KERNEL);
+	}
 	dev_info(dev->dev, "rf-2a4m1 reset_resume complete (ch=%d)\n", ch);
 	return 0;
 }

@@ -2966,6 +2966,15 @@ static bool rf_2a4m1_ft_mac_is_zero(const rf_2a4m1_mac_addr *a)
 	return rf_2a4m1_sme_bytes_zero(a->a, RF_2A4M1_ETH_ALEN);
 }
 
+void rf_2a4m1_sme_ft_attach(struct rf_2a4m1_sme *s, struct rf_2a4m1_sme_ft *ft)
+{
+	if (!s)
+		return;
+	if (ft)
+		memset(ft, 0, sizeof *ft);
+	s->ft = ft;
+}
+
 bool rf_2a4m1_sme_ft_is_enabled(const struct rf_2a4m1_sme *s)
 {
 	return s && s->ft && s->ft->enabled;

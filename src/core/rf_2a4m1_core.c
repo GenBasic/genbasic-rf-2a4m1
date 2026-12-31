@@ -18,16 +18,37 @@
 #define RF_2A4M1_MH_ADDR2  10
 #define RF_2A4M1_MH_ADDR3  16
 #define RF_2A4M1_MH_SEQ    22
+#define RF_2A4M1_MESH_PREQ_FIXED  26
+#define RF_2A4M1_MESH_PREQ_PER_TARGET 11
+#define RF_2A4M1_MESH_PREP_BODY 31
+#define RF_2A4M1_MESH_PERR_FIXED 2
+#define RF_2A4M1_MESH_PERR_PER_DEST 13
+#define RF_2A4M1_MESH_RANN_BODY 21
 
 /* file-local forward declarations */
 static bool rf_2a4m1_fw_wow_is_magic_pkt(const uint8_t *eth, size_t eth_len,
                                 const uint8_t mac[6]);
 static bool rf_2a4m1_fw_wow_match_pattern(const struct rf_2a4m1_fw_wow_pattern *p,
                                  const uint8_t *eth, size_t eth_len);
+static bool rf_2a4m1_mesh_hwmp_disc_seen(const struct rf_2a4m1_mesh_hwmp *h, const rf_2a4m1_mac_addr *orig, uint32_t disc_id);
+static bool rf_2a4m1_mesh_parse_ies(const uint8_t *ies, size_t len, enum rf_2a4m1_mesh_mpm_kind kind,
+                           struct rf_2a4m1_mesh_id *mid, struct rf_2a4m1_mesh_config *cfg,
+                           struct rf_2a4m1_mesh_peering_ie *mpm);
+static bool rf_2a4m1_mesh_scope_ok(const struct rf_2a4m1_mesh_peer *p, const struct rf_2a4m1_mesh_id *mid,
+                          const struct rf_2a4m1_mesh_config *cfg);
+static const uint8_t *rf_2a4m1_mesh_find_ie(const uint8_t *ies, size_t len, uint8_t eid, size_t *elen);
+static rf_2a4m1_s8021x_status rf_2a4m1_mesh_rx_close(struct rf_2a4m1_mesh_peer *p, const uint8_t *in, size_t len);
+static rf_2a4m1_s8021x_status rf_2a4m1_mesh_rx_confirm(struct rf_2a4m1_mesh_peer *p, const uint8_t *in, size_t len);
+static rf_2a4m1_s8021x_status rf_2a4m1_mesh_rx_open(struct rf_2a4m1_mesh_peer *p, const uint8_t *in, size_t len,
+                                  uint8_t *out, size_t cap, size_t *out_len);
+static size_t rf_2a4m1_mesh_sp_check(const uint8_t *in, size_t len, uint8_t action);
+static size_t rf_2a4m1_mesh_sp_hdr(uint8_t *out, size_t cap, uint8_t action);
 static size_t rf_2a4m1_put_bss_body(uint8_t *b, size_t cap, uint64_t timestamp, uint16_t beacon_int,
                            uint16_t cap_info, const uint8_t *ssid, uint8_t ssid_len,
                            uint8_t channel, const uint8_t *rates, uint8_t n_rates,
                            const uint8_t *rsn, uint8_t rsn_len);
+static struct rf_2a4m1_mesh_path *rf_2a4m1_mesh_path_slot(struct rf_2a4m1_mesh_path_table *t, const rf_2a4m1_mac_addr *dest);
+static uint32_t rf_2a4m1_mesh_metric_add(uint32_t acc, uint32_t hop);
 static void rf_2a4m1_emit_one_rule(uint8_t *r, uint8_t action, uint16_t offset,
 			  const uint8_t *mask_bits, uint32_t mask_bytes,
 			  const uint8_t *pattern, uint32_t pat_len);
@@ -35,6 +56,9 @@ static void rf_2a4m1_fw_wow_record(struct rf_2a4m1_fw_wow_pat_ctx *ctx, uint32_t
                           int16_t pat_idx, struct rf_2a4m1_fw_wow_wakeup *out);
 static void rf_2a4m1_fwc_wr_le16(uint8_t *p, uint16_t v);
 static void rf_2a4m1_fwc_wr_le32(uint8_t *p, uint32_t v);
+static void rf_2a4m1_mesh_fill_confirm(const struct rf_2a4m1_mesh_peer *p, struct rf_2a4m1_mesh_confirm_frame *c);
+static void rf_2a4m1_mesh_fill_open(const struct rf_2a4m1_mesh_peer *p, struct rf_2a4m1_mesh_open_frame *o);
+static void rf_2a4m1_mesh_hwmp_disc_remember(struct rf_2a4m1_mesh_hwmp *h, const rf_2a4m1_mac_addr *orig, uint32_t disc_id);
 static void rf_2a4m1_slot_remove_at(struct rf_2a4m1_core_timer_table *t, uint32_t idx);
 static void rf_2a4m1_wr_hdr(struct rf_2a4m1_wr *w, uint8_t stype, const rf_2a4m1_mac_addr *da,
                    const rf_2a4m1_mac_addr *sa, const rf_2a4m1_mac_addr *bssid, uint16_t seq_ctrl);
@@ -588,6 +612,946 @@ int rf_2a4m1_wds_encap_eth(const uint8_t *eth, size_t eth_len,
 	if (payload_len > 0u)
 		rf_2a4m1_copy_mem(out + hlen + RF_2A4M1_WDS_LLC_SNAP_LEN, eth + RF_2A4M1_WDS_ETH_HDR_LEN, payload_len);
 	return (int)total;
+}
+
+static uint32_t rf_2a4m1_mesh_metric_add(uint32_t acc, uint32_t hop)
+{
+	uint32_t sum = acc + hop;
+	if (sum < acc)                        /* uint32 wrap → saturate */
+		return RF_2A4M1_MESH_HWMP_MAX_METRIC;
+	return sum;
+}
+
+size_t rf_2a4m1_mesh_preq_build(uint8_t *out, size_t cap, const struct rf_2a4m1_mesh_preq *q)
+{
+	if (!out || !q || q->target_count == 0 || q->target_count > RF_2A4M1_MESH_HWMP_MAX_TARGETS)
+		return 0;
+	if (q->flags & RF_2A4M1_MESH_PREQ_FLAG_ADDR_EXT)          /* external-address PREQ out of scope */
+		return 0;
+	size_t body = RF_2A4M1_MESH_PREQ_FIXED + (size_t)q->target_count * RF_2A4M1_MESH_PREQ_PER_TARGET;
+	if (body > 255)                                  /* IE length octet caps the body at 255 */
+		return 0;
+	struct rf_2a4m1_wr w;
+	rf_2a4m1_wr_init(&w, out, cap);
+	rf_2a4m1_wr_u8(&w, RF_2A4M1_MESH_EID_PREQ);
+	rf_2a4m1_wr_u8(&w, (uint8_t)body);
+	rf_2a4m1_wr_u8(&w, q->flags);
+	rf_2a4m1_wr_u8(&w, q->hop_count);
+	rf_2a4m1_wr_u8(&w, q->ttl);
+	rf_2a4m1_wr_le32(&w, q->path_disc_id);
+	rf_2a4m1_wr_bytes(&w, q->originator.a, RF_2A4M1_ETH_ALEN);
+	rf_2a4m1_wr_le32(&w, q->originator_sn);
+	rf_2a4m1_wr_le32(&w, q->lifetime);
+	rf_2a4m1_wr_le32(&w, q->metric);
+	rf_2a4m1_wr_u8(&w, q->target_count);
+	for (uint8_t i = 0; i < q->target_count; i++) {
+		rf_2a4m1_wr_u8(&w, q->targets[i].flags);
+		rf_2a4m1_wr_bytes(&w, q->targets[i].addr.a, RF_2A4M1_ETH_ALEN);
+		rf_2a4m1_wr_le32(&w, q->targets[i].hwmp_sn);
+	}
+	return rf_2a4m1_wr_done(&w);
+}
+
+bool rf_2a4m1_mesh_preq_parse(const uint8_t *ie, size_t len, struct rf_2a4m1_mesh_preq *q)
+{
+	if (!ie || !q || len < 2)
+		return false;
+	if (ie[0] != RF_2A4M1_MESH_EID_PREQ)
+		return false;
+	size_t body = ie[1];
+	if ((size_t)(2 + body) > len || body < RF_2A4M1_MESH_PREQ_FIXED)
+		return false;
+	memset(q, 0, sizeof *q);
+	size_t o = 2;
+	q->flags = ie[o++];
+	if (q->flags & RF_2A4M1_MESH_PREQ_FLAG_ADDR_EXT)          /* external-address PREQ out of scope */
+		return false;
+	q->hop_count = ie[o++];
+	q->ttl = ie[o++];
+	q->path_disc_id = rf_2a4m1_get_le32(&ie[o]); o += 4;
+	memcpy(q->originator.a, &ie[o], RF_2A4M1_ETH_ALEN); o += RF_2A4M1_ETH_ALEN;
+	q->originator_sn = rf_2a4m1_get_le32(&ie[o]); o += 4;
+	q->lifetime = rf_2a4m1_get_le32(&ie[o]); o += 4;
+	q->metric = rf_2a4m1_get_le32(&ie[o]); o += 4;
+	q->target_count = ie[o++];
+	if (q->target_count == 0 || q->target_count > RF_2A4M1_MESH_HWMP_MAX_TARGETS)
+		return false;
+	if (body != RF_2A4M1_MESH_PREQ_FIXED + (size_t)q->target_count * RF_2A4M1_MESH_PREQ_PER_TARGET)
+		return false;
+	for (uint8_t i = 0; i < q->target_count; i++) {
+		q->targets[i].flags = ie[o++];
+		memcpy(q->targets[i].addr.a, &ie[o], RF_2A4M1_ETH_ALEN); o += RF_2A4M1_ETH_ALEN;
+		q->targets[i].hwmp_sn = rf_2a4m1_get_le32(&ie[o]); o += 4;
+	}
+	return true;
+}
+
+size_t rf_2a4m1_mesh_prep_build(uint8_t *out, size_t cap, const struct rf_2a4m1_mesh_prep *r)
+{
+	if (!out || !r)
+		return 0;
+	if (r->flags & RF_2A4M1_MESH_PREQ_FLAG_ADDR_EXT)
+		return 0;
+	struct rf_2a4m1_wr w;
+	rf_2a4m1_wr_init(&w, out, cap);
+	rf_2a4m1_wr_u8(&w, RF_2A4M1_MESH_EID_PREP);
+	rf_2a4m1_wr_u8(&w, RF_2A4M1_MESH_PREP_BODY);
+	rf_2a4m1_wr_u8(&w, r->flags);
+	rf_2a4m1_wr_u8(&w, r->hop_count);
+	rf_2a4m1_wr_u8(&w, r->ttl);
+	rf_2a4m1_wr_bytes(&w, r->target.a, RF_2A4M1_ETH_ALEN);
+	rf_2a4m1_wr_le32(&w, r->target_sn);
+	rf_2a4m1_wr_le32(&w, r->lifetime);
+	rf_2a4m1_wr_le32(&w, r->metric);
+	rf_2a4m1_wr_bytes(&w, r->originator.a, RF_2A4M1_ETH_ALEN);
+	rf_2a4m1_wr_le32(&w, r->originator_sn);
+	return rf_2a4m1_wr_done(&w);
+}
+
+bool rf_2a4m1_mesh_prep_parse(const uint8_t *ie, size_t len, struct rf_2a4m1_mesh_prep *r)
+{
+	if (!ie || !r || len < 2)
+		return false;
+	if (ie[0] != RF_2A4M1_MESH_EID_PREP || ie[1] != RF_2A4M1_MESH_PREP_BODY || (size_t)(2 + RF_2A4M1_MESH_PREP_BODY) > len)
+		return false;
+	memset(r, 0, sizeof *r);
+	size_t o = 2;
+	r->flags = ie[o++];
+	if (r->flags & RF_2A4M1_MESH_PREQ_FLAG_ADDR_EXT)
+		return false;
+	r->hop_count = ie[o++];
+	r->ttl = ie[o++];
+	memcpy(r->target.a, &ie[o], RF_2A4M1_ETH_ALEN); o += RF_2A4M1_ETH_ALEN;
+	r->target_sn = rf_2a4m1_get_le32(&ie[o]); o += 4;
+	r->lifetime = rf_2a4m1_get_le32(&ie[o]); o += 4;
+	r->metric = rf_2a4m1_get_le32(&ie[o]); o += 4;
+	memcpy(r->originator.a, &ie[o], RF_2A4M1_ETH_ALEN); o += RF_2A4M1_ETH_ALEN;
+	r->originator_sn = rf_2a4m1_get_le32(&ie[o]); o += 4;
+	return true;
+}
+
+bool rf_2a4m1_mesh_perr_parse(const uint8_t *ie, size_t len, struct rf_2a4m1_mesh_perr *e)
+{
+	if (!ie || !e || len < 2)
+		return false;
+	if (ie[0] != RF_2A4M1_MESH_EID_PERR)
+		return false;
+	size_t body = ie[1];
+	if ((size_t)(2 + body) > len || body < RF_2A4M1_MESH_PERR_FIXED)
+		return false;
+	memset(e, 0, sizeof *e);
+	size_t o = 2;
+	e->ttl = ie[o++];
+	e->dest_count = ie[o++];
+	if (e->dest_count == 0 || e->dest_count > RF_2A4M1_MESH_HWMP_MAX_DESTS)
+		return false;
+	if (body != RF_2A4M1_MESH_PERR_FIXED + (size_t)e->dest_count * RF_2A4M1_MESH_PERR_PER_DEST)
+		return false;
+	for (uint8_t i = 0; i < e->dest_count; i++) {
+		e->dests[i].flags = ie[o++];
+		memcpy(e->dests[i].addr.a, &ie[o], RF_2A4M1_ETH_ALEN); o += RF_2A4M1_ETH_ALEN;
+		e->dests[i].hwmp_sn = rf_2a4m1_get_le32(&ie[o]); o += 4;
+		e->dests[i].reason = rf_2a4m1_get_le16(&ie[o]); o += 2;
+	}
+	return true;
+}
+
+void rf_2a4m1_mesh_path_table_init(struct rf_2a4m1_mesh_path_table *t)
+{
+	if (t)
+		memset(t, 0, sizeof *t);
+}
+
+struct rf_2a4m1_mesh_path *rf_2a4m1_mesh_path_lookup(struct rf_2a4m1_mesh_path_table *t, const rf_2a4m1_mac_addr *dest)
+{
+	if (!t || !dest)
+		return NULL;
+	for (size_t i = 0; i < RF_2A4M1_MESH_MAX_PATHS; i++)
+		if (t->paths[i].valid && rf_2a4m1_mac_eq(&t->paths[i].dest, dest))
+			return &t->paths[i];
+	return NULL;
+}
+
+static struct rf_2a4m1_mesh_path *rf_2a4m1_mesh_path_slot(struct rf_2a4m1_mesh_path_table *t, const rf_2a4m1_mac_addr *dest)
+{
+	struct rf_2a4m1_mesh_path *free_slot = NULL;
+	struct rf_2a4m1_mesh_path *evict_inval = NULL;   /* LRU among invalidated (reclaim-first) slots */
+	struct rf_2a4m1_mesh_path *evict_any = NULL;     /* LRU among all slots (last resort) */
+	for (size_t i = 0; i < RF_2A4M1_MESH_MAX_PATHS; i++) {
+		struct rf_2a4m1_mesh_path *p = &t->paths[i];
+		if (rf_2a4m1_mac_eq(&p->dest, dest) && (p->valid || p->sn != 0 || p->metric != 0))
+			return p;                   /* a known (possibly-invalidated) entry for dest */
+		if (!free_slot && !p->valid && p->sn == 0 && p->metric == 0)
+			free_slot = p;
+		if (!p->valid && (p->sn != 0 || p->metric != 0) &&
+		    (!evict_inval || p->used_seq < evict_inval->used_seq))
+			evict_inval = p;
+		if (!evict_any || p->used_seq < evict_any->used_seq)
+			evict_any = p;
+	}
+	if (free_slot)
+		return free_slot;
+	struct rf_2a4m1_mesh_path *victim = evict_inval ? evict_inval : evict_any;
+	if (victim)
+		memset(victim, 0, sizeof *victim);   /* drop stale remembered state before reuse */
+	return victim;
+}
+
+bool rf_2a4m1_mesh_path_update(struct rf_2a4m1_mesh_path_table *t, const rf_2a4m1_mac_addr *dest, const rf_2a4m1_mac_addr *next_hop,
+                      uint32_t sn, uint32_t metric, uint8_t hop_count, uint32_t lifetime)
+{
+	if (!t || !dest || !next_hop)
+		return false;
+	struct rf_2a4m1_mesh_path *slot = rf_2a4m1_mesh_path_slot(t, dest);
+	if (!slot)
+		return false;
+	/* If this slot already holds known state for `dest` (valid OR invalidated-but-remembered),
+	 * apply the HWMP freshness rule (§14.10.8.4): accept iff sn newer, OR sn equal and metric
+	 * strictly smaller (a better path at the same sequence number). A never-used slot has no
+	 * remembered state, so a first install always wins. */
+	bool known = rf_2a4m1_mac_eq(&slot->dest, dest) && (slot->valid || slot->sn != 0 || slot->metric != 0);
+	if (known && !slot->valid) {
+		/* There is no live path to protect, so the leap bound below does not apply: a node that
+		 * kept discovering while we had no path to it may be far ahead. A number far BEHIND
+		 * ours means the node restarted. Only a slightly older or equal one is stale. */
+		if (!rf_2a4m1_mesh_hwmp_sn_gt(sn, slot->sn) &&
+		    (int32_t)(slot->sn - sn) <= (int32_t)RF_2A4M1_MESH_HWMP_MAX_SN_DELTA)
+			return false;
+	} else if (known) {
+		if (rf_2a4m1_mesh_hwmp_sn_gt(sn, slot->sn)) {
+			/* bound how far an offered SN may leap. (int32_t)(sn - stored) is the
+			 * wraparound-safe "how much newer" distance (matches mesh_hwmp_sn_gt). A leap
+			 * larger than MESH_HWMP_MAX_SN_DELTA lets an attacker install stored+2^30 and
+			 * lock the genuine node out for ~2^30 discoveries. */
+			if ((int32_t)(sn - slot->sn) > (int32_t)RF_2A4M1_MESH_HWMP_MAX_SN_DELTA)
+				return false;
+		} else if (sn == slot->sn && metric < slot->metric) {
+			/* equal-SN zero-metric floor. metric=0 always wins the "strictly
+			 * smaller" tiebreak against any positive metric; refuse it so a spoofed
+			 * zero-metric PREP/PREQ cannot hijack a live path at the same SN. */
+			if (metric == 0 && slot->metric > 0)
+				return false;
+		} else {
+			return false;   /* not newer, and not a better equal-SN metric */
+		}
+	}
+	slot->valid = true;
+	slot->dest = *dest;
+	slot->next_hop = *next_hop;
+	slot->metric = metric;
+	slot->sn = sn;
+	slot->hop_count = hop_count;
+	slot->lifetime = lifetime;
+	slot->used_seq = ++t->clock;   /* freshest — stamps this slot for the LRU eviction order */
+	return true;
+}
+
+bool rf_2a4m1_mesh_path_invalidate(struct rf_2a4m1_mesh_path_table *t, const rf_2a4m1_mac_addr *dest)
+{
+	struct rf_2a4m1_mesh_path *cur = rf_2a4m1_mesh_path_lookup(t, dest);
+	if (!cur)
+		return false;
+	cur->valid = false;      /* keep dest/sn so a stale re-add is still freshness-checked */
+	return true;
+}
+
+void rf_2a4m1_mesh_hwmp_init(struct rf_2a4m1_mesh_hwmp *h, const rf_2a4m1_mac_addr *self)
+{
+	if (!h || !self)
+		return;
+	memset(h, 0, sizeof *h);
+	h->self = *self;
+	rf_2a4m1_mesh_path_table_init(&h->table);
+}
+
+size_t rf_2a4m1_mesh_hwmp_start_preq(struct rf_2a4m1_mesh_hwmp *h, const rf_2a4m1_mac_addr *target, uint32_t path_disc_id,
+                            uint8_t ttl, uint32_t lifetime, uint8_t *out, size_t cap)
+{
+	if (!h || !target || !out)
+		return 0;
+	h->hwmp_sn++;                                /* freshen our own sequence number */
+	struct rf_2a4m1_mesh_preq q;
+	memset(&q, 0, sizeof q);
+	q.flags = 0;
+	q.hop_count = 0;
+	q.ttl = ttl;
+	q.path_disc_id = path_disc_id;
+	q.originator = h->self;
+	q.originator_sn = h->hwmp_sn;
+	q.lifetime = lifetime;
+	q.metric = 0;                                /* accumulates hop-by-hop */
+	q.target_count = 1;
+	q.targets[0].flags = RF_2A4M1_MESH_PREQ_TARGET_TO | RF_2A4M1_MESH_PREQ_TARGET_USN;
+	q.targets[0].addr = *target;
+	q.targets[0].hwmp_sn = 0;                    /* unknown target SN */
+	return rf_2a4m1_mesh_preq_build(out, cap, &q);
+}
+
+static bool rf_2a4m1_mesh_hwmp_disc_seen(const struct rf_2a4m1_mesh_hwmp *h, const rf_2a4m1_mac_addr *orig, uint32_t disc_id)
+{
+	for (size_t i = 0; i < RF_2A4M1_MESH_HWMP_DISC_CACHE; i++) {
+		const struct rf_2a4m1_mesh_hwmp_disc *d = &h->disc[i];
+		if (d->valid && d->path_disc_id == disc_id && rf_2a4m1_mac_eq(&d->originator, orig))
+			return true;
+	}
+	return false;
+}
+
+static void rf_2a4m1_mesh_hwmp_disc_remember(struct rf_2a4m1_mesh_hwmp *h, const rf_2a4m1_mac_addr *orig, uint32_t disc_id)
+{
+	struct rf_2a4m1_mesh_hwmp_disc *free_slot = NULL;
+	struct rf_2a4m1_mesh_hwmp_disc *lru = NULL;
+	for (size_t i = 0; i < RF_2A4M1_MESH_HWMP_DISC_CACHE; i++) {
+		struct rf_2a4m1_mesh_hwmp_disc *d = &h->disc[i];
+		if (d->valid && d->path_disc_id == disc_id && rf_2a4m1_mac_eq(&d->originator, orig)) {
+			d->used_seq = ++h->disc_clock;   /* refresh — still live */
+			return;
+		}
+		if (!d->valid && !free_slot)
+			free_slot = d;
+		if (d->valid && (!lru || d->used_seq < lru->used_seq))
+			lru = d;
+	}
+	struct rf_2a4m1_mesh_hwmp_disc *slot = free_slot ? free_slot : lru;
+	if (!slot)
+		return;
+	slot->valid = true;
+	slot->originator = *orig;
+	slot->path_disc_id = disc_id;
+	slot->used_seq = ++h->disc_clock;
+}
+
+rf_2a4m1_s8021x_status rf_2a4m1_mesh_hwmp_rx_preq(struct rf_2a4m1_mesh_hwmp *h, const uint8_t *ie, size_t len,
+                                const rf_2a4m1_mac_addr *transmitter, uint32_t link_metric,
+                                uint8_t *out, size_t cap, size_t *out_len)
+{
+	if (!h || !ie || !transmitter)
+		return RF_2A4M1_S8021X_ERR_INVAL;
+	if (out_len)
+		*out_len = 0;
+	struct rf_2a4m1_mesh_preq q;
+	if (!rf_2a4m1_mesh_preq_parse(ie, len, &q))
+		return RF_2A4M1_S8021X_ERR_INVAL;
+
+	/* A PREQ claiming to ORIGINATE from our own address is spoofed by definition — we never
+	 * sent it. Accepting it installs a path whose destination is our own MAC via the
+	 * attacker: a forwarding loop, and an interception primitive for anything that resolves
+	 * our address through the path table. §14.10 requires this check and mac80211 makes it
+	 * explicitly. */
+	if (rf_2a4m1_mac_eq(&q.originator, &h->self))
+		return RF_2A4M1_S8021X_ERR_INVAL;
+
+	/* TTL gate. A PREQ that has exhausted its TTL is dead; accepting it would still
+	 * write the reverse path and answer with a PREP that re-seeds a dead discovery. */
+	if (q.ttl == 0)
+		return RF_2A4M1_S8021X_ERR_INVAL;
+
+	bool seen = rf_2a4m1_mesh_hwmp_disc_seen(h, &q.originator, q.path_disc_id);
+	rf_2a4m1_mesh_hwmp_disc_remember(h, &q.originator, q.path_disc_id);
+
+	/* Install/refresh the REVERSE path to the PREQ originator via the transmitter. */
+	uint32_t acc_metric = rf_2a4m1_mesh_metric_add(q.metric, link_metric);   /* saturating — no overflow wrap */
+	uint8_t  hops = (uint8_t)(q.hop_count + 1);
+	bool better = rf_2a4m1_mesh_path_update(&h->table, &q.originator, transmitter, q.originator_sn,
+	                               acc_metric, hops, q.lifetime);
+
+	/* a discovery floods, so the same (originator, path_disc_id) arrives once per
+	 * neighbour, and the first copy to arrive is not always the one with the best metric. The
+	 * freshness rule above takes a better copy. A copy that changed nothing, which includes
+	 * every replay, gets no second PREP. */
+	if (seen && !better)
+		return RF_2A4M1_S8021X_OK;
+
+	/* If we are a listed target, answer with a PREP back toward the originator. */
+	for (uint8_t i = 0; i < q.target_count; i++) {
+		if (!rf_2a4m1_mac_eq(&q.targets[i].addr, &h->self))
+			continue;
+		if (!out)
+			return RF_2A4M1_S8021X_OK;
+		/* Freshen our own SN so the PREP carries an up-to-date target SN.
+		 * do not let a wire-offered target SN drive ours by an unbounded leap
+		 * (attacker could force our SN to stored+2^30). Cap the absorb at MAX_SN_DELTA. */
+		if (rf_2a4m1_mesh_hwmp_sn_gt(q.targets[i].hwmp_sn, h->hwmp_sn) &&
+		    (int32_t)(q.targets[i].hwmp_sn - h->hwmp_sn) <= (int32_t)RF_2A4M1_MESH_HWMP_MAX_SN_DELTA)
+			h->hwmp_sn = q.targets[i].hwmp_sn;
+		h->hwmp_sn++;
+		struct rf_2a4m1_mesh_prep r;
+		memset(&r, 0, sizeof r);
+		r.flags = 0;
+		r.hop_count = 0;
+		/* emit PREP with ttl decremented (exhausted PREQ already rejected above). */
+		r.ttl = (uint8_t)(q.ttl - 1);
+		r.target = h->self;
+		r.target_sn = h->hwmp_sn;
+		r.lifetime = q.lifetime;
+		r.metric = 0;                        /* accumulates on the way back */
+		r.originator = q.originator;
+		r.originator_sn = q.originator_sn;
+		size_t n = rf_2a4m1_mesh_prep_build(out, cap, &r);
+		if (!n)
+			return RF_2A4M1_S8021X_ERR_NOSPACE;
+		if (out_len)
+			*out_len = n;
+		return RF_2A4M1_S8021X_OK;
+	}
+	return RF_2A4M1_S8021X_OK;
+}
+
+rf_2a4m1_s8021x_status rf_2a4m1_mesh_hwmp_rx_prep(struct rf_2a4m1_mesh_hwmp *h, const uint8_t *ie, size_t len,
+                                const rf_2a4m1_mac_addr *transmitter, uint32_t link_metric)
+{
+	if (!h || !ie || !transmitter)
+		return RF_2A4M1_S8021X_ERR_INVAL;
+	struct rf_2a4m1_mesh_prep r;
+	if (!rf_2a4m1_mesh_prep_parse(ie, len, &r))
+		return RF_2A4M1_S8021X_ERR_INVAL;
+	/* Same reasoning as the PREQ path: a PREP whose TARGET is our own address would install
+	 * a route to ourselves via the sender. */
+	if (rf_2a4m1_mac_eq(&r.target, &h->self))
+		return RF_2A4M1_S8021X_ERR_INVAL;
+
+	/* TTL gate (dead PREP must not install a forward path). */
+	if (r.ttl == 0)
+		return RF_2A4M1_S8021X_ERR_INVAL;
+
+	/* unsolicited PREP. A PREP is only meaningful if we originated the matching PREQ
+	 * (originator == self) or we previously installed a reverse path to the PREQ originator
+	 * (we are on the return path). Without this, any radio-range station installs an arbitrary
+	 * forward path by forging a PREP with a high target_sn. */
+	if (!rf_2a4m1_mac_eq(&r.originator, &h->self) &&
+	    rf_2a4m1_mesh_path_lookup(&h->table, &r.originator) == NULL)
+		return RF_2A4M1_S8021X_ERR_REJECTED;
+
+	/* Install/refresh the FORWARD path to the PREP target via the transmitter. */
+	uint32_t acc_metric = rf_2a4m1_mesh_metric_add(r.metric, link_metric);   /* saturating — no overflow wrap */
+	uint8_t  hops = (uint8_t)(r.hop_count + 1);
+	rf_2a4m1_mesh_path_update(&h->table, &r.target, transmitter, r.target_sn, acc_metric,
+	                 hops, r.lifetime);
+	return RF_2A4M1_S8021X_OK;
+}
+
+int rf_2a4m1_mesh_hwmp_rx_perr(struct rf_2a4m1_mesh_hwmp *h, const uint8_t *ie, size_t len,
+                      const rf_2a4m1_mac_addr *transmitter)
+{
+	if (!h || !ie || !transmitter)
+		return -1;
+	struct rf_2a4m1_mesh_perr e;
+	if (!rf_2a4m1_mesh_perr_parse(ie, len, &e))
+		return -1;
+	/* TTL gate. */
+	if (e.ttl == 0)
+		return -1;
+	int n = 0;
+	for (uint8_t i = 0; i < e.dest_count; i++) {
+		const struct rf_2a4m1_mesh_perr_dest *d = &e.dests[i];
+		struct rf_2a4m1_mesh_path *cur = rf_2a4m1_mesh_path_lookup(&h->table, &d->addr);
+		if (!cur)
+			continue;
+		/* only the current next_hop may tear this path down. Without a transmitter
+		 * parameter the check was unexpressible; any TA could PERR any dest. */
+		if (!rf_2a4m1_mac_eq(transmitter, &cur->next_hop))
+			continue;
+		/* enforce the per-dest hwmp_sn that was previously parsed and ignored.
+		 * A PERR whose SN is strictly older than the path's remembered SN is a stale or
+		 * replayed error and must not tear the fresher route down. The element has no
+		 * "SN present" flag (its only flag is Address Extension): SN 0 means unknown, and
+		 * then the invalidate is unconditional (still needs next_hop match above). */
+		if (d->hwmp_sn != 0 && rf_2a4m1_mesh_hwmp_sn_gt(cur->sn, d->hwmp_sn))
+			continue;   /* stale PERR — path is fresher */
+		if (rf_2a4m1_mesh_path_invalidate(&h->table, &d->addr))
+			n++;
+	}
+	return n;
+}
+
+size_t rf_2a4m1_mesh_id_build(uint8_t *out, size_t cap, const struct rf_2a4m1_mesh_id *m)
+{
+	if (!out || !m || m->len > RF_2A4M1_MESH_MAX_ID_LEN || cap < (size_t)(2 + m->len))
+		return 0;
+	out[0] = RF_2A4M1_MESH_EID_ID;
+	out[1] = m->len;
+	if (m->len)
+		memcpy(&out[2], m->id, m->len);
+	return (size_t)(2 + m->len);
+}
+
+bool rf_2a4m1_mesh_id_parse(const uint8_t *ie, size_t len, struct rf_2a4m1_mesh_id *m)
+{
+	if (!ie || !m || len < 2)
+		return false;
+	if (ie[0] != RF_2A4M1_MESH_EID_ID)
+		return false;
+	uint8_t l = ie[1];
+	if (l > RF_2A4M1_MESH_MAX_ID_LEN || (size_t)(2 + l) > len)
+		return false;
+	m->len = l;
+	memset(m->id, 0, sizeof m->id);
+	if (l)
+		memcpy(m->id, &ie[2], l);
+	return true;
+}
+
+size_t rf_2a4m1_mesh_config_build(uint8_t *out, size_t cap, const struct rf_2a4m1_mesh_config *c)
+{
+	if (!out || !c || cap < 2 + RF_2A4M1_MESH_CONFIG_BODY)
+		return 0;
+	out[0] = RF_2A4M1_MESH_EID_CONFIG;
+	out[1] = RF_2A4M1_MESH_CONFIG_BODY;
+	out[2] = c->path_sel_proto;
+	out[3] = c->path_sel_metric;
+	out[4] = c->congestion_ctrl;
+	out[5] = c->sync_method;
+	out[6] = c->auth_proto;
+	out[7] = c->formation_info;
+	out[8] = c->capability;
+	return 2 + RF_2A4M1_MESH_CONFIG_BODY;
+}
+
+bool rf_2a4m1_mesh_config_parse(const uint8_t *ie, size_t len, struct rf_2a4m1_mesh_config *c)
+{
+	if (!ie || !c || len < 2 + RF_2A4M1_MESH_CONFIG_BODY)
+		return false;
+	if (ie[0] != RF_2A4M1_MESH_EID_CONFIG || ie[1] != RF_2A4M1_MESH_CONFIG_BODY)
+		return false;
+	c->path_sel_proto  = ie[2];
+	c->path_sel_metric = ie[3];
+	c->congestion_ctrl = ie[4];
+	c->sync_method     = ie[5];
+	c->auth_proto      = ie[6];
+	c->formation_info  = ie[7];
+	c->capability      = ie[8];
+	return true;
+}
+
+size_t rf_2a4m1_mesh_peering_ie_build(uint8_t *out, size_t cap, const struct rf_2a4m1_mesh_peering_ie *p)
+{
+	if (!out || !p)
+		return 0;
+	/* body = proto(2) + local(2) [+ peer(2)] [+ reason(2)] [+ pmk(16)] */
+	size_t body = 4;
+	if (p->has_peer_link_id) body += 2;
+	if (p->has_reason)       body += 2;
+	if (p->has_pmk)          body += RF_2A4M1_MESH_PMK_LEN;
+	if (body > 255 || cap < 2 + body)
+		return 0;
+	size_t o = 0;
+	out[o++] = RF_2A4M1_MESH_EID_PEERING_MGMT;
+	out[o++] = (uint8_t)body;
+	rf_2a4m1_put_le16(&out[o], p->protocol_id);   o += 2;
+	rf_2a4m1_put_le16(&out[o], p->local_link_id); o += 2;
+	if (p->has_peer_link_id) { rf_2a4m1_put_le16(&out[o], p->peer_link_id); o += 2; }
+	if (p->has_reason)       { rf_2a4m1_put_le16(&out[o], p->reason);       o += 2; }
+	if (p->has_pmk)          { memcpy(&out[o], p->pmk, RF_2A4M1_MESH_PMK_LEN);   o += RF_2A4M1_MESH_PMK_LEN; }
+	return o;
+}
+
+bool rf_2a4m1_mesh_peering_ie_parse(const uint8_t *ie, size_t len, enum rf_2a4m1_mesh_mpm_kind kind,
+                           struct rf_2a4m1_mesh_peering_ie *p)
+{
+	if (!ie || !p || len < 2)
+		return false;
+	if (ie[0] != RF_2A4M1_MESH_EID_PEERING_MGMT)
+		return false;
+	size_t body = ie[1];
+	if ((size_t)(2 + body) > len || body < 4)
+		return false;
+
+	memset(p, 0, sizeof *p);
+	/* Determine field presence from the frame kind + the body length. */
+	bool peer = false, reason = false, pmk = false;
+	switch (kind) {
+	case RF_2A4M1_MESH_MPM_OPEN:
+		/* proto(2)+local(2) [+pmk(16)] → body 4 or 20 */
+		if (body == 4)       { }
+		else if (body == 20) { pmk = true; }
+		else return false;
+		break;
+	case RF_2A4M1_MESH_MPM_CONFIRM:
+		/* proto(2)+local(2)+peer(2) [+pmk(16)] → body 6 or 22 */
+		if (body == 6)       { peer = true; }
+		else if (body == 22) { peer = true; pmk = true; }
+		else return false;
+		break;
+	case RF_2A4M1_MESH_MPM_CLOSE:
+		/* proto(2)+local(2)[+peer(2)]+reason(2)[+pmk(16)] → 6 / 8 / 22 / 24 */
+		if      (body == 6)  { reason = true; }
+		else if (body == 8)  { peer = true; reason = true; }
+		else if (body == 22) { reason = true; pmk = true; }
+		else if (body == 24) { peer = true; reason = true; pmk = true; }
+		else return false;
+		break;
+	default:
+		return false;
+	}
+
+	size_t o = 2;
+	p->protocol_id   = rf_2a4m1_get_le16(&ie[o]); o += 2;
+	p->local_link_id = rf_2a4m1_get_le16(&ie[o]); o += 2;
+	if (peer)   { p->has_peer_link_id = true; p->peer_link_id = rf_2a4m1_get_le16(&ie[o]); o += 2; }
+	if (reason) { p->has_reason = true;       p->reason = rf_2a4m1_get_le16(&ie[o]);       o += 2; }
+	if (pmk)    { p->has_pmk = true;          memcpy(p->pmk, &ie[o], RF_2A4M1_MESH_PMK_LEN);    o += RF_2A4M1_MESH_PMK_LEN; }
+	return true;
+}
+
+static size_t rf_2a4m1_mesh_sp_hdr(uint8_t *out, size_t cap, uint8_t action)
+{
+	if (cap < 2)
+		return 0;
+	out[0] = RF_2A4M1_MESH_CAT_SELF_PROTECTED;
+	out[1] = action;
+	return 2;
+}
+
+static size_t rf_2a4m1_mesh_sp_check(const uint8_t *in, size_t len, uint8_t action)
+{
+	if (len < 2 || in[0] != RF_2A4M1_MESH_CAT_SELF_PROTECTED || in[1] != action)
+		return 0;
+	return 2;
+}
+
+size_t rf_2a4m1_mesh_open_build(uint8_t *out, size_t cap, const struct rf_2a4m1_mesh_open_frame *f)
+{
+	if (!out || !f)
+		return 0;
+	/* Self-Protected header then Capability(2,LE) + MeshID / MeshConfig / MPM element builders
+	 * folded into the live tail. The sp-hdr + the old cap<p+2 prologue fold into the sticky-error
+	 * cursor; a sub-build 0 (overflow / NULL) stays a hard reject (old `if (!n) return 0`). */
+	struct rf_2a4m1_wr w;
+	rf_2a4m1_wr_init(&w, out, cap);
+	size_t h = rf_2a4m1_mesh_sp_hdr(rf_2a4m1_wr_tail(&w), rf_2a4m1_wr_avail(&w), RF_2A4M1_MESH_SP_ACT_OPEN);
+	if (!h)
+		return 0;
+	rf_2a4m1_wr_advance(&w, h);
+	rf_2a4m1_wr_le16(&w, f->capability);
+	size_t n;
+	n = rf_2a4m1_mesh_id_build(rf_2a4m1_wr_tail(&w), rf_2a4m1_wr_avail(&w), &f->mid);         if (!n) return 0; rf_2a4m1_wr_advance(&w, n);
+	n = rf_2a4m1_mesh_config_build(rf_2a4m1_wr_tail(&w), rf_2a4m1_wr_avail(&w), &f->cfg);     if (!n) return 0; rf_2a4m1_wr_advance(&w, n);
+	n = rf_2a4m1_mesh_peering_ie_build(rf_2a4m1_wr_tail(&w), rf_2a4m1_wr_avail(&w), &f->mpm); if (!n) return 0; rf_2a4m1_wr_advance(&w, n);
+	return rf_2a4m1_wr_done(&w);
+}
+
+static const uint8_t *rf_2a4m1_mesh_find_ie(const uint8_t *ies, size_t len, uint8_t eid, size_t *elen)
+{
+	while (len >= 2 && (size_t)2 + ies[1] <= len) {
+		if (ies[0] == eid) {
+			*elen = (size_t)2 + ies[1];
+			return ies;
+		}
+		len -= (size_t)2 + ies[1];
+		ies += (size_t)2 + ies[1];
+	}
+	return NULL;
+}
+
+static bool rf_2a4m1_mesh_parse_ies(const uint8_t *ies, size_t len, enum rf_2a4m1_mesh_mpm_kind kind,
+                           struct rf_2a4m1_mesh_id *mid, struct rf_2a4m1_mesh_config *cfg,
+                           struct rf_2a4m1_mesh_peering_ie *mpm)
+{
+	size_t n = 0;
+	const uint8_t *e = rf_2a4m1_mesh_find_ie(ies, len, RF_2A4M1_MESH_EID_ID, &n);
+	if (!e || !rf_2a4m1_mesh_id_parse(e, n, mid))
+		return false;
+	if (cfg) {
+		e = rf_2a4m1_mesh_find_ie(ies, len, RF_2A4M1_MESH_EID_CONFIG, &n);
+		if (!e || !rf_2a4m1_mesh_config_parse(e, n, cfg))
+			return false;
+	}
+	e = rf_2a4m1_mesh_find_ie(ies, len, RF_2A4M1_MESH_EID_PEERING_MGMT, &n);
+	return e && rf_2a4m1_mesh_peering_ie_parse(e, n, kind, mpm);
+}
+
+bool rf_2a4m1_mesh_open_parse(const uint8_t *in, size_t len, struct rf_2a4m1_mesh_open_frame *f)
+{
+	if (!in || !f)
+		return false;
+	size_t p = rf_2a4m1_mesh_sp_check(in, len, RF_2A4M1_MESH_SP_ACT_OPEN);
+	if (!p || len < p + 2)
+		return false;
+	f->capability = rf_2a4m1_get_le16(&in[p]); p += 2;
+	return rf_2a4m1_mesh_parse_ies(&in[p], len - p, RF_2A4M1_MESH_MPM_OPEN, &f->mid, &f->cfg, &f->mpm);
+}
+
+size_t rf_2a4m1_mesh_confirm_build(uint8_t *out, size_t cap, const struct rf_2a4m1_mesh_confirm_frame *f)
+{
+	if (!out || !f)
+		return 0;
+	/* Self-Protected header then Capability(2,LE) + AID(2,LE) + MeshID / MeshConfig / MPM element
+	 * builders folded into the live tail. sp-hdr + old cap<p+4 prologue fold into the cursor. */
+	struct rf_2a4m1_wr w;
+	rf_2a4m1_wr_init(&w, out, cap);
+	size_t h = rf_2a4m1_mesh_sp_hdr(rf_2a4m1_wr_tail(&w), rf_2a4m1_wr_avail(&w), RF_2A4M1_MESH_SP_ACT_CONFIRM);
+	if (!h)
+		return 0;
+	rf_2a4m1_wr_advance(&w, h);
+	rf_2a4m1_wr_le16(&w, f->capability);
+	rf_2a4m1_wr_le16(&w, f->aid);
+	size_t n;
+	n = rf_2a4m1_mesh_id_build(rf_2a4m1_wr_tail(&w), rf_2a4m1_wr_avail(&w), &f->mid);         if (!n) return 0; rf_2a4m1_wr_advance(&w, n);
+	n = rf_2a4m1_mesh_config_build(rf_2a4m1_wr_tail(&w), rf_2a4m1_wr_avail(&w), &f->cfg);     if (!n) return 0; rf_2a4m1_wr_advance(&w, n);
+	n = rf_2a4m1_mesh_peering_ie_build(rf_2a4m1_wr_tail(&w), rf_2a4m1_wr_avail(&w), &f->mpm); if (!n) return 0; rf_2a4m1_wr_advance(&w, n);
+	return rf_2a4m1_wr_done(&w);
+}
+
+bool rf_2a4m1_mesh_confirm_parse(const uint8_t *in, size_t len, struct rf_2a4m1_mesh_confirm_frame *f)
+{
+	if (!in || !f)
+		return false;
+	size_t p = rf_2a4m1_mesh_sp_check(in, len, RF_2A4M1_MESH_SP_ACT_CONFIRM);
+	if (!p || len < p + 4)
+		return false;
+	f->capability = rf_2a4m1_get_le16(&in[p]); p += 2;
+	f->aid        = rf_2a4m1_get_le16(&in[p]); p += 2;
+	return rf_2a4m1_mesh_parse_ies(&in[p], len - p, RF_2A4M1_MESH_MPM_CONFIRM, &f->mid, &f->cfg, &f->mpm);
+}
+
+size_t rf_2a4m1_mesh_close_build(uint8_t *out, size_t cap, const struct rf_2a4m1_mesh_close_frame *f)
+{
+	if (!out || !f)
+		return 0;
+	/* Self-Protected header then MeshID + MPM element builders folded into the live tail. sp-hdr
+	 * folds into the cursor; a sub-build 0 stays a hard reject (old `if (!n) return 0`). */
+	struct rf_2a4m1_wr w;
+	rf_2a4m1_wr_init(&w, out, cap);
+	size_t h = rf_2a4m1_mesh_sp_hdr(rf_2a4m1_wr_tail(&w), rf_2a4m1_wr_avail(&w), RF_2A4M1_MESH_SP_ACT_CLOSE);
+	if (!h)
+		return 0;
+	rf_2a4m1_wr_advance(&w, h);
+	size_t n;
+	n = rf_2a4m1_mesh_id_build(rf_2a4m1_wr_tail(&w), rf_2a4m1_wr_avail(&w), &f->mid);         if (!n) return 0; rf_2a4m1_wr_advance(&w, n);
+	n = rf_2a4m1_mesh_peering_ie_build(rf_2a4m1_wr_tail(&w), rf_2a4m1_wr_avail(&w), &f->mpm); if (!n) return 0; rf_2a4m1_wr_advance(&w, n);
+	return rf_2a4m1_wr_done(&w);
+}
+
+bool rf_2a4m1_mesh_close_parse(const uint8_t *in, size_t len, struct rf_2a4m1_mesh_close_frame *f)
+{
+	if (!in || !f)
+		return false;
+	size_t p = rf_2a4m1_mesh_sp_check(in, len, RF_2A4M1_MESH_SP_ACT_CLOSE);
+	if (!p)
+		return false;
+	return rf_2a4m1_mesh_parse_ies(&in[p], len - p, RF_2A4M1_MESH_MPM_CLOSE, &f->mid, NULL, &f->mpm);
+}
+
+void rf_2a4m1_mesh_peer_init(struct rf_2a4m1_mesh_peer *p, const rf_2a4m1_mac_addr *self, const rf_2a4m1_mac_addr *peer,
+                    const struct rf_2a4m1_mesh_id *mid, const struct rf_2a4m1_mesh_config *cfg,
+                    uint16_t local_link_id)
+{
+	if (!p || !self || !peer || !mid || !cfg)
+		return;
+	memset(p, 0, sizeof *p);
+	p->state = RF_2A4M1_MESH_MPM_IDLE;
+	p->self = *self;
+	p->peer = *peer;
+	p->mid = *mid;
+	p->cfg = *cfg;
+	p->local_link_id = local_link_id;
+	p->max_retries = RF_2A4M1_MESH_MPM_DEFAULT_MAX_RETRIES;
+}
+
+static void rf_2a4m1_mesh_fill_open(const struct rf_2a4m1_mesh_peer *p, struct rf_2a4m1_mesh_open_frame *o)
+{
+	memset(o, 0, sizeof *o);
+	o->capability = p->capability;
+	o->mid = p->mid;
+	o->cfg = p->cfg;
+	o->mpm.protocol_id = RF_2A4M1_MESH_MPM_PROTO_MPM;
+	o->mpm.local_link_id = p->local_link_id;
+}
+
+static void rf_2a4m1_mesh_fill_confirm(const struct rf_2a4m1_mesh_peer *p, struct rf_2a4m1_mesh_confirm_frame *c)
+{
+	memset(c, 0, sizeof *c);
+	c->capability = p->capability;
+	c->aid = p->aid;
+	c->mid = p->mid;
+	c->cfg = p->cfg;
+	c->mpm.protocol_id = RF_2A4M1_MESH_MPM_PROTO_MPM;
+	c->mpm.local_link_id = p->local_link_id;
+	c->mpm.has_peer_link_id = true;
+	c->mpm.peer_link_id = p->peer_link_id;
+}
+
+size_t rf_2a4m1_mesh_mpm_open(struct rf_2a4m1_mesh_peer *p, uint8_t *out, size_t cap)
+{
+	if (!p || !out || p->state != RF_2A4M1_MESH_MPM_IDLE)
+		return 0;
+	struct rf_2a4m1_mesh_open_frame o;
+	rf_2a4m1_mesh_fill_open(p, &o);
+	size_t n = rf_2a4m1_mesh_open_build(out, cap, &o);
+	if (!n)
+		return 0;
+	p->state = RF_2A4M1_MESH_MPM_OPN_SNT;
+	p->retries = 0;
+	return n;
+}
+
+static bool rf_2a4m1_mesh_scope_ok(const struct rf_2a4m1_mesh_peer *p, const struct rf_2a4m1_mesh_id *mid,
+                          const struct rf_2a4m1_mesh_config *cfg)
+{
+	if (!rf_2a4m1_mesh_id_eq(mid, &p->mid))
+		return false;
+	/* The path-selection protocol + metric + auth protocol must match for a peering to
+	 * form (a configuration-policy check, §14.3). */
+	if (cfg->path_sel_proto != p->cfg.path_sel_proto ||
+	    cfg->path_sel_metric != p->cfg.path_sel_metric ||
+	    cfg->auth_proto != p->cfg.auth_proto)
+		return false;
+	return true;
+}
+
+static rf_2a4m1_s8021x_status rf_2a4m1_mesh_rx_open(struct rf_2a4m1_mesh_peer *p, const uint8_t *in, size_t len,
+                                  uint8_t *out, size_t cap, size_t *out_len)
+{
+	struct rf_2a4m1_mesh_open_frame o;
+	if (!rf_2a4m1_mesh_open_parse(in, len, &o))
+		return RF_2A4M1_S8021X_ERR_INVAL;
+	if (!rf_2a4m1_mesh_scope_ok(p, &o.mid, &o.cfg))
+		return RF_2A4M1_S8021X_ERR_REJECTED;
+	if (o.mpm.protocol_id != RF_2A4M1_MESH_MPM_PROTO_MPM)
+		return RF_2A4M1_S8021X_ERR_REJECTED;
+
+	/* An Open is only meaningful once we have actively opened (symmetric formation). */
+	if (p->state == RF_2A4M1_MESH_MPM_IDLE || p->state == RF_2A4M1_MESH_MPM_HOLDING)
+		return RF_2A4M1_S8021X_ERR_STATE;
+
+	/* Record / confirm the peer's link id. */
+	if (p->have_peer_link_id && p->peer_link_id != o.mpm.local_link_id)
+		return RF_2A4M1_S8021X_ERR_REJECTED;   /* a second, contradictory Open */
+	p->peer_link_id = o.mpm.local_link_id;
+	p->have_peer_link_id = true;
+
+	/* Emit a Confirm echoing the peer's link id. */
+	struct rf_2a4m1_mesh_confirm_frame c;
+	rf_2a4m1_mesh_fill_confirm(p, &c);
+	size_t n = rf_2a4m1_mesh_confirm_build(out, cap, &c);
+	if (!n)
+		return RF_2A4M1_S8021X_ERR_NOSPACE;
+	if (out_len)
+		*out_len = n;
+
+	/* Transition per §14.3: an OPN_ACPT event. */
+	switch (p->state) {
+	case RF_2A4M1_MESH_MPM_OPN_SNT:  p->state = RF_2A4M1_MESH_MPM_OPN_RCVD; break;
+	case RF_2A4M1_MESH_MPM_CNF_RCVD: p->state = RF_2A4M1_MESH_MPM_ESTAB;    break;
+	case RF_2A4M1_MESH_MPM_OPN_RCVD: /* retransmit our Confirm, stay */ break;
+	case RF_2A4M1_MESH_MPM_ESTAB:    /* retransmit our Confirm, stay */ break;
+	default: break;
+	}
+	return RF_2A4M1_S8021X_OK;
+}
+
+static rf_2a4m1_s8021x_status rf_2a4m1_mesh_rx_confirm(struct rf_2a4m1_mesh_peer *p, const uint8_t *in, size_t len)
+{
+	struct rf_2a4m1_mesh_confirm_frame c;
+	if (!rf_2a4m1_mesh_confirm_parse(in, len, &c))
+		return RF_2A4M1_S8021X_ERR_INVAL;
+	if (!rf_2a4m1_mesh_scope_ok(p, &c.mid, &c.cfg))
+		return RF_2A4M1_S8021X_ERR_REJECTED;
+	if (c.mpm.protocol_id != RF_2A4M1_MESH_MPM_PROTO_MPM || !c.mpm.has_peer_link_id)
+		return RF_2A4M1_S8021X_ERR_REJECTED;
+
+	/* A Confirm is only meaningful once we have actively opened (symmetric formation),
+	 * mirroring mesh_rx_open. Reject a Confirm in IDLE/HOLDING BEFORE recording any peer
+	 * link id — otherwise a spoofed Confirm (echoing our local link id) poisons
+	 * peer_link_id/have_peer_link_id on a frame we reject, breaking the "state UNCHANGED on
+	 * reject" contract and blocking the later genuine peering. */
+	if (p->state == RF_2A4M1_MESH_MPM_IDLE || p->state == RF_2A4M1_MESH_MPM_HOLDING)
+		return RF_2A4M1_S8021X_ERR_STATE;
+
+	/* The Confirm must echo OUR local link id in its Peer Link ID field. */
+	if (c.mpm.peer_link_id != p->local_link_id)
+		return RF_2A4M1_S8021X_ERR_REJECTED;
+	/* And its Local Link ID must match the peer id we recorded from its Open (if any). */
+	if (p->have_peer_link_id && c.mpm.local_link_id != p->peer_link_id)
+		return RF_2A4M1_S8021X_ERR_REJECTED;
+	if (!p->have_peer_link_id) {
+		p->peer_link_id = c.mpm.local_link_id;
+		p->have_peer_link_id = true;
+	}
+
+	switch (p->state) {
+	case RF_2A4M1_MESH_MPM_OPN_SNT:  p->state = RF_2A4M1_MESH_MPM_CNF_RCVD; break;   /* CNF before the peer's Open */
+	case RF_2A4M1_MESH_MPM_OPN_RCVD: p->state = RF_2A4M1_MESH_MPM_ESTAB;    break;   /* the peering completes */
+	case RF_2A4M1_MESH_MPM_CNF_RCVD: /* duplicate Confirm, stay */ break;
+	case RF_2A4M1_MESH_MPM_ESTAB:    /* duplicate Confirm, stay */ break;
+	default:
+		return RF_2A4M1_S8021X_ERR_STATE;
+	}
+	return RF_2A4M1_S8021X_OK;
+}
+
+static rf_2a4m1_s8021x_status rf_2a4m1_mesh_rx_close(struct rf_2a4m1_mesh_peer *p, const uint8_t *in, size_t len)
+{
+	struct rf_2a4m1_mesh_close_frame c;
+	if (!rf_2a4m1_mesh_close_parse(in, len, &c))
+		return RF_2A4M1_S8021X_ERR_INVAL;
+	if (!rf_2a4m1_mesh_id_eq(&c.mid, &p->mid))
+		return RF_2A4M1_S8021X_ERR_REJECTED;
+	if (!c.mpm.has_reason)
+		return RF_2A4M1_S8021X_ERR_REJECTED;
+	/* If a Peer Link ID is present it must reference our link; the sender's Local Link ID
+	 * must match the peer id we recorded (when we have one). */
+	if (c.mpm.has_peer_link_id && c.mpm.peer_link_id != p->local_link_id)
+		return RF_2A4M1_S8021X_ERR_REJECTED;
+	if (p->have_peer_link_id && c.mpm.local_link_id != p->peer_link_id)
+		return RF_2A4M1_S8021X_ERR_REJECTED;
+
+	p->close_reason = c.mpm.reason;
+	p->state = RF_2A4M1_MESH_MPM_HOLDING;
+	return RF_2A4M1_S8021X_OK;
+}
+
+rf_2a4m1_s8021x_status rf_2a4m1_mesh_mpm_rx(struct rf_2a4m1_mesh_peer *p, const rf_2a4m1_mac_addr *src,
+                          const uint8_t *in, size_t len,
+                          uint8_t *out, size_t cap, size_t *out_len)
+{
+	if (!p || !in || !src)
+		return RF_2A4M1_S8021X_ERR_INVAL;
+	if (out_len)
+		*out_len = 0;
+	/* Source verification : p->peer is the only station allowed to drive this FSM.
+	 * Without this check the stored peer address was write-only decoration — any TA could
+	 * inject Open/Confirm/Close. The data path on the live HAL already binds TA; the
+	 * management path must do the same. */
+	if (!rf_2a4m1_mac_eq(src, &p->peer))
+		return RF_2A4M1_S8021X_ERR_REJECTED;
+	if (len < 2 || in[0] != RF_2A4M1_MESH_CAT_SELF_PROTECTED)
+		return RF_2A4M1_S8021X_ERR_INVAL;
+	switch (in[1]) {
+	case RF_2A4M1_MESH_SP_ACT_OPEN:
+		if (!out)
+			return RF_2A4M1_S8021X_ERR_INVAL;
+		return rf_2a4m1_mesh_rx_open(p, in, len, out, cap, out_len);
+	case RF_2A4M1_MESH_SP_ACT_CONFIRM:
+		return rf_2a4m1_mesh_rx_confirm(p, in, len);
+	case RF_2A4M1_MESH_SP_ACT_CLOSE:
+		return rf_2a4m1_mesh_rx_close(p, in, len);
+	default:
+		return RF_2A4M1_S8021X_ERR_INVAL;
+	}
+}
+
+size_t rf_2a4m1_mesh_mpm_close(struct rf_2a4m1_mesh_peer *p, uint16_t reason, uint8_t *out, size_t cap)
+{
+	if (!p || !out)
+		return 0;
+	struct rf_2a4m1_mesh_close_frame c;
+	memset(&c, 0, sizeof c);
+	c.mid = p->mid;
+	c.mpm.protocol_id = RF_2A4M1_MESH_MPM_PROTO_MPM;
+	c.mpm.local_link_id = p->local_link_id;
+	if (p->have_peer_link_id) {
+		c.mpm.has_peer_link_id = true;
+		c.mpm.peer_link_id = p->peer_link_id;
+	}
+	c.mpm.has_reason = true;
+	c.mpm.reason = reason;
+	size_t n = rf_2a4m1_mesh_close_build(out, cap, &c);
+	if (!n)
+		return 0;
+	p->close_reason = reason;
+	p->state = RF_2A4M1_MESH_MPM_HOLDING;
+	return n;
 }
 
 void rf_2a4m1_core_timer_table_init(struct rf_2a4m1_core_timer_table *t)

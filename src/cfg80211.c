@@ -20,6 +20,7 @@
 #include <linux/slab.h>
 #include <linux/delay.h>
 #include <linux/ieee80211.h>
+#include <crypto/algapi.h>
 #include <net/cfg80211.h>
 #include <net/sock.h>
 #include <linux/if_arp.h>
@@ -88,6 +89,9 @@ static const u32 rf_2a4m1_cipher_suites[] = {
 	WLAN_CIPHER_SUITE_GCMP,		/* host SW offload via core gcmp.c */
 	WLAN_CIPHER_SUITE_GCMP_256,	/* host SW offload via core gcmp.c (Suite-B 192) */
 	WLAN_CIPHER_SUITE_AES_CMAC,	/* 00-0f-ac:6; hostapd 2.10 reads this as WPA_DRIVER_CAPA_ENC_BIP */
+	WLAN_CIPHER_SUITE_BIP_GMAC_128,	/* 00-0f-ac:11; host SW offload via core bip.c */
+	WLAN_CIPHER_SUITE_BIP_GMAC_256,	/* 00-0f-ac:12; Suite-B 192 host SW via core bip.c */
+	WLAN_CIPHER_SUITE_BIP_CMAC_256,	/* 00-0f-ac:13; host SW offload via core bip.c */
 };
 
 /* ================================================================== */
@@ -187,6 +191,9 @@ static void rf_2a4m1_scan_stop(struct rf_2a4m1_dev *dev);
 static void rf_2a4m1_roc_cancel_all(struct rf_2a4m1_dev *dev);
 static void rf_2a4m1_pno_cancel_all(struct rf_2a4m1_dev *dev, bool notify);
 static void rf_2a4m1_ibss_stop(struct rf_2a4m1_dev *dev);
+static void rf_2a4m1_mesh_stop(struct rf_2a4m1_dev *dev);
+static void rf_2a4m1_mesh_rx_beacon(struct rf_2a4m1_dev *dev, const u8 *frame,
+				    size_t len);
 
 static int rf_2a4m1_ndo_stop(struct net_device *ndev)
 {
@@ -198,8 +205,29 @@ static int rf_2a4m1_ndo_stop(struct net_device *ndev)
 	rf_2a4m1_roc_cancel_all(dev);
 	rf_2a4m1_pno_cancel_all(dev, true);
 	rf_2a4m1_ibss_stop(dev);
+	rf_2a4m1_mesh_stop(dev);
+	rf_2a4m1_tdls_clear_all(dev);
+	spin_lock_bh(&dev->qos_map_lock);
+	WRITE_ONCE(dev->qos_map_valid, false);
+	spin_unlock_bh(&dev->qos_map_lock);
+	mutex_lock(&dev->sme_lock);
+	dev->hw_key_installed = false;
+	memzero_explicit(dev->hw_tk, sizeof(dev->hw_tk));
+	memzero_explicit(dev->hw_gtk, sizeof(dev->hw_gtk));
+	dev->ft_ies_valid = false;
+	dev->ft_ies_len = 0;
+	dev->ft_mdid = 0;
+	memzero_explicit(dev->ft_ies, sizeof(dev->ft_ies));
+	memzero_explicit(&dev->sme_ft, sizeof(dev->sme_ft));
+	mutex_unlock(&dev->sme_lock);
 	spin_lock_bh(&dev->wow_lock);
 	rf_2a4m1_fw_wow_pat_disarm(&dev->wow);
+	memzero_explicit(dev->wow_kek, sizeof(dev->wow_kek));
+	memzero_explicit(dev->wow_kck, sizeof(dev->wow_kck));
+	memzero_explicit(dev->wow_cfg_buf, sizeof(dev->wow_cfg_buf));
+	dev->wow_replay_ctr = 0;
+	dev->wow_cfg_len = 0;
+	dev->wow_rekey_valid = false;
 	spin_unlock_bh(&dev->wow_lock);
 	return 0;
 }
@@ -213,6 +241,19 @@ static netdev_tx_t rf_2a4m1_ndo_start_xmit(struct sk_buff *skb,
 	if (ndev->ieee80211_ptr &&
 	    ndev->ieee80211_ptr->iftype == NL80211_IFTYPE_MONITOR) {
 		rf_2a4m1_usb_monitor_tx(dev, skb->data, skb->len);
+		dev_kfree_skb(skb);
+		return NETDEV_TX_OK;
+	}
+
+	if (ndev->ieee80211_ptr &&
+	    ndev->ieee80211_ptr->iftype == NL80211_IFTYPE_MESH_POINT) {
+		ret = rf_2a4m1_usb_mesh_data_tx(dev, skb->data, skb->len);
+		if (!ret) {
+			ndev->stats.tx_packets++;
+			ndev->stats.tx_bytes += skb->len;
+		} else {
+			ndev->stats.tx_dropped++;
+		}
 		dev_kfree_skb(skb);
 		return NETDEV_TX_OK;
 	}
@@ -233,7 +274,7 @@ static netdev_tx_t rf_2a4m1_ndo_start_xmit(struct sk_buff *skb,
 	/* AP data is fromDS. The station path below is toDS and waits for
 	 * the in-driver 4-way's hw_key_installed flag. */
 	if (ndev->ieee80211_ptr &&
-	    ndev->ieee80211_ptr->iftype == NL80211_IFTYPE_AP) {
+	    rf_2a4m1_iftype_is_ap(ndev->ieee80211_ptr->iftype)) {
 		struct sk_buff *ack = NULL;
 		u8 status_pktid = 0;
 
@@ -464,6 +505,7 @@ void rf_2a4m1_sta_after_rx(struct rf_2a4m1_dev *dev)
 		u16 reason = dev->sme.link_lost_reason ? : WLAN_REASON_UNSPECIFIED;
 
 		dev->sta_linked = false;
+		WRITE_ONCE(dev->sta_in_ps, false);
 		dev->hw_key_installed = false;
 		dev_info(dev->dev, "link lost: subtype=%u reason=%u protected=%u\n",
 			 dev->sme.link_lost_subtype, reason,
@@ -485,14 +527,14 @@ void rf_2a4m1_sta_after_rx(struct rf_2a4m1_dev *dev)
 
 	if (!dev->hw_key_installed || !dev->sme.data_key_valid)
 		return;
-	if (memcmp(dev->hw_tk, dev->sme.installed_tk, sizeof(dev->hw_tk))) {
+	if (crypto_memneq(dev->hw_tk, dev->sme.installed_tk, sizeof(dev->hw_tk))) {
 		/* The chip encrypts at transmit time, and message 4 must still go out under the
 		 * old key: stop the data path and let everything queued leave first. */
 		netif_tx_disable(dev->ndev);
 		rf_2a4m1_usb_tx_settle(dev);
 		rf_2a4m1_usb_install_hw_keys(dev);
 		rf_2a4m1_tx_resume(dev);
-	} else if (memcmp(dev->hw_gtk, dev->sme.gtk, sizeof(dev->hw_gtk)) ||
+	} else if (crypto_memneq(dev->hw_gtk, dev->sme.gtk, sizeof(dev->hw_gtk)) ||
 		   dev->hw_gtk_keyid != dev->sme.gtk_keyid) {
 		rf_2a4m1_usb_install_hw_gtk(dev);
 	}
@@ -1132,6 +1174,9 @@ void rf_2a4m1_scan_rx_bss(struct rf_2a4m1_dev *dev, const u8 *frame, u16 len,
 			mutex_unlock(&dev->ibss_lock);
 		}
 	}
+	if (READ_ONCE(dev->mesh_joined) && len >= 36 &&
+	    ((frame[0] >> 4) & 0xf) == 8)
+		rf_2a4m1_mesh_rx_beacon(dev, frame, len);
 }
 
 /*
@@ -1240,10 +1285,20 @@ static void rf_2a4m1_scan_rx_energy_report(struct rf_2a4m1_dev *dev, u16 freq)
 	u32 c1 = rf_2a4m1_reg_read(dev, RF2A4M1_REG_RX_STA_CNT1);
 	u32 c2 = rf_2a4m1_reg_read(dev, RF2A4M1_REG_RX_STA_CNT2);
 	u32 tx = rf_2a4m1_reg_read(dev, RF2A4M1_REG_TX_STA_CNT0);
+	u32 fcca = c1 & 0xffffu;
+	u32 busy_ms = min_t(u32, RF_2A4M1_SCAN_DWELL_MS, fcca / 10u);
+
+	if (freq) {
+		spin_lock_bh(&dev->survey_lock);
+		rf_2a4m1_survey_record_cca(&dev->survey, freq,
+					   RF_2A4M1_SCAN_DWELL_MS, busy_ms, 0u,
+					   false, 0);
+		spin_unlock_bh(&dev->survey_lock);
+	}
 
 	dev_dbg(dev->dev,
 		"  rxenergy: freq=%u false_cca=%u phy_err=%u crc_err=%u tx_ctl=0x%08x [raw cnt0=0x%08x cnt1=0x%08x cnt2=0x%08x]\n",
-		freq, c1 & 0xffff, c0 >> 16, c0 & 0xffff, tx, c0, c1, c2);
+		freq, fcca, c0 >> 16, c0 & 0xffff, tx, c0, c1, c2);
 }
 
 /*
@@ -1783,7 +1838,16 @@ static void rf_2a4m1_adopt_supplicant_rsne(struct rf_2a4m1_dev *dev,
 		if (left < (size_t)2 + len)
 			break;                 /* truncated tail: stop, never read past it */
 		if (id == 48 /* WLAN_EID_RSN */) {
+			struct rf_2a4m1_pmf_rsne_info rinfo;
+
 			rf_2a4m1_sme_set_assoc_rsne(&dev->sme, p, (size_t)2 + len);
+			if (rf_2a4m1_pmf_rsne_parse_suites(p, (size_t)2 + len, &rinfo) &&
+			    rinfo.has_group_mgmt &&
+			    (rinfo.group_mgmt_cipher == RF_2A4M1_PMF_BIP_CMAC128 ||
+			     rinfo.group_mgmt_cipher == RF_2A4M1_PMF_BIP_GMAC128 ||
+			     rinfo.group_mgmt_cipher == RF_2A4M1_PMF_BIP_GMAC256 ||
+			     rinfo.group_mgmt_cipher == RF_2A4M1_PMF_BIP_CMAC256))
+				dev->sme.bip_suite = rinfo.group_mgmt_cipher;
 			dev_info(dev->dev,
 				 "connect: assoc RSNE adopted verbatim from the connect request (%u B)\n",
 				 (unsigned)(2 + len));
@@ -1926,6 +1990,7 @@ static int rf_2a4m1_cfg_connect(struct wiphy *wiphy, struct net_device *ndev,
 
 	mutex_lock(&dev->sme_lock);
 	dev->sta_linked = false;
+	WRITE_ONCE(dev->sta_in_ps, false);
 	dev->hw_key_installed = false;
 	dev->sta_protected = have_pmk || sae;
 	rf_2a4m1_sme_init(&dev->sme, RF_2A4M1_SME_ROLE_STA, &dev->macaddr,
@@ -1965,6 +2030,8 @@ static int rf_2a4m1_cfg_connect(struct wiphy *wiphy, struct net_device *ndev,
 	if (conn->ie && conn->ie_len >= 2) {
 		u8 aies[sizeof(dev->sme.assoc_ies)];
 		size_t pos = 0, out_n = 0;
+		bool has_mde = false;
+		u16 mdid = 0;
 
 		while (pos + 2 <= conn->ie_len) {
 			u8 id = conn->ie[pos];
@@ -1972,7 +2039,12 @@ static int rf_2a4m1_cfg_connect(struct wiphy *wiphy, struct net_device *ndev,
 
 			if (pos + 2 + elen > conn->ie_len)
 				break;
-			if ((id == 59 || id == 70 || id == 127) && elen > 0 &&
+			if (id == 54 && elen >= 2) {
+				mdid = get_unaligned_le16(conn->ie + pos + 2);
+				has_mde = true;
+			}
+			if ((id == 54 || id == 55 || id == 59 || id == 70 ||
+			     id == 127) && elen > 0 &&
 			    out_n + 2 + elen <= sizeof(aies)) {
 				memcpy(aies + out_n, conn->ie + pos, 2 + elen);
 				out_n += 2 + elen;
@@ -1980,6 +2052,14 @@ static int rf_2a4m1_cfg_connect(struct wiphy *wiphy, struct net_device *ndev,
 			pos += 2 + elen;
 		}
 		rf_2a4m1_sme_set_assoc_ies(&dev->sme, aies, out_n);
+		if (has_mde) {
+			memset(&dev->sme_ft, 0, sizeof(dev->sme_ft));
+			rf_2a4m1_sme_ft_attach(&dev->sme, &dev->sme_ft);
+			rf_2a4m1_sme_set_ft(&dev->sme, mdid,
+					    conn->ssid, conn->ssid_len,
+					    dev->connect_bssid, ETH_ALEN);
+			dev->ft_mdid = mdid;
+		}
 	}
 	/* AFTER sme_init (which memsets the SME) and BEFORE connect_start arms the state machine:
 	 * adopt what the supplicant negotiated. See rf_2a4m1_adopt_supplicant_rsne(). */
@@ -2148,7 +2228,27 @@ static int rf_2a4m1_cfg_disconnect(struct wiphy *wiphy, struct net_device *ndev,
 	rf_2a4m1_usb_stat_report(dev);
 	mutex_lock(&dev->sme_lock);
 	dev->sta_linked = false;
+	WRITE_ONCE(dev->sta_in_ps, false);
 	dev->hw_key_installed = false;
+	memzero_explicit(dev->hw_tk, sizeof(dev->hw_tk));
+	memzero_explicit(dev->hw_gtk, sizeof(dev->hw_gtk));
+	rf_2a4m1_tdls_clear_all(dev);
+	spin_lock_bh(&dev->qos_map_lock);
+	WRITE_ONCE(dev->qos_map_valid, false);
+	spin_unlock_bh(&dev->qos_map_lock);
+	spin_lock_bh(&dev->wow_lock);
+	memzero_explicit(dev->wow_kek, sizeof(dev->wow_kek));
+	memzero_explicit(dev->wow_kck, sizeof(dev->wow_kck));
+	memzero_explicit(dev->wow_cfg_buf, sizeof(dev->wow_cfg_buf));
+	dev->wow_replay_ctr = 0;
+	dev->wow_cfg_len = 0;
+	dev->wow_rekey_valid = false;
+	spin_unlock_bh(&dev->wow_lock);
+	dev->ft_ies_valid = false;
+	dev->ft_ies_len = 0;
+	dev->ft_mdid = 0;
+	memzero_explicit(dev->ft_ies, sizeof(dev->ft_ies));
+	memzero_explicit(&dev->sme_ft, sizeof(dev->sme_ft));
 	rf_2a4m1_sme_tx_protected_deauth(&dev->sme, reason_code);
 	mutex_unlock(&dev->sme_lock);
 	cfg80211_disconnected(ndev, reason_code, NULL, 0, true, GFP_KERNEL);
@@ -2177,20 +2277,55 @@ static int rf_2a4m1_cfg_add_key(struct wiphy *wiphy, rf_2a4m1_cfg_dev *cdev,
 	if (mac_addr)
 		memcpy(k.peer.a, mac_addr, RF_2A4M1_ETH_ALEN);
 
+	/* STA-mode pairwise key for a non-AP peer = 802.11z TDLS TPK. */
+	if (ndev->ieee80211_ptr &&
+	    rf_2a4m1_iftype_is_sta(ndev->ieee80211_ptr->iftype) &&
+	    RF_2A4M1_KEY_PAIRWISE(type) && mac_addr &&
+	    !ether_addr_equal(mac_addr, dev->connect_bssid) &&
+	    params->cipher == WLAN_CIPHER_SUITE_CCMP &&
+	    params->key && params->key_len == 16) {
+		int ti, free_i = -1;
+
+		spin_lock_bh(&dev->tdls_lock);
+		for (ti = 0; ti < RF_2A4M1_TDLS_MAX_PEERS; ti++) {
+			if (dev->tdls_peers[ti].used &&
+			    ether_addr_equal(dev->tdls_peers[ti].mac, mac_addr)) {
+				free_i = ti;
+				break;
+			}
+			if (!dev->tdls_peers[ti].used && free_i < 0)
+				free_i = ti;
+		}
+		if (free_i >= 0) {
+			dev->tdls_peers[free_i].used = true;
+			ether_addr_copy(dev->tdls_peers[free_i].mac, mac_addr);
+			memcpy(dev->tdls_peers[free_i].tpk, params->key, 16);
+			dev->tdls_peers[free_i].tpk_valid = true;
+			dev->tdls_peers[free_i].tx_pn = 0;
+			memset(&dev->tdls_peers[free_i].rx_replay, 0,
+			       sizeof(dev->tdls_peers[free_i].rx_replay));
+		}
+		spin_unlock_bh(&dev->tdls_lock);
+		memzero_explicit(&k, sizeof(k));
+		return free_i >= 0 ? 0 : -ENOSPC;
+	}
+
 	/* Downward face: program the key through the kernel USB HAL. */
 	if (ndev->ieee80211_ptr &&
-	    ndev->ieee80211_ptr->iftype == NL80211_IFTYPE_AP)
+	    rf_2a4m1_iftype_is_ap(ndev->ieee80211_ptr->iftype))
 		rf_2a4m1_ap_keyop_reset(dev);
 	if (dev->hal.ops && dev->hal.ops->set_key) {
 		int ret = dev->hal.ops->set_key(&dev->hal, key_index, &k);
 
+		memzero_explicit(&k, sizeof(k));
 		if (ndev->ieee80211_ptr &&
-		    ndev->ieee80211_ptr->iftype == NL80211_IFTYPE_AP)
+		    rf_2a4m1_iftype_is_ap(ndev->ieee80211_ptr->iftype))
 			rf_2a4m1_ap_keyop_log(dev, "add_key", key_index);
 		return ret;
 	}
+	memzero_explicit(&k, sizeof(k));
 	if (ndev->ieee80211_ptr &&
-	    ndev->ieee80211_ptr->iftype == NL80211_IFTYPE_AP)
+	    rf_2a4m1_iftype_is_ap(ndev->ieee80211_ptr->iftype))
 		rf_2a4m1_ap_keyop_log(dev, "add_key", key_index);
 	return 0;
 }
@@ -2242,8 +2377,22 @@ static int rf_2a4m1_cfg_del_key(struct wiphy *wiphy, rf_2a4m1_cfg_dev *cdev,
 	memset(&k, 0, sizeof(k));	/* cipher 0 = clear the slot */
 	k.type = RF_2A4M1_KEY_PAIRWISE(type) ? 1 : 0;
 	k.key_id = key_index;
-	if (mac_addr)
+	if (mac_addr) {
+		int ti;
+
+		spin_lock_bh(&dev->tdls_lock);
+		for (ti = 0; ti < RF_2A4M1_TDLS_MAX_PEERS; ti++) {
+			if (dev->tdls_peers[ti].used &&
+			    ether_addr_equal(dev->tdls_peers[ti].mac, mac_addr)) {
+				memzero_explicit(dev->tdls_peers[ti].tpk, 16);
+				dev->tdls_peers[ti].tpk_valid = false;
+				dev->tdls_peers[ti].tx_pn = 0;
+				break;
+			}
+		}
+		spin_unlock_bh(&dev->tdls_lock);
 		memcpy(k.peer.a, mac_addr, RF_2A4M1_ETH_ALEN);
+	}
 	if (dev->hal.ops && dev->hal.ops->set_key)
 		return dev->hal.ops->set_key(&dev->hal, key_index, &k);
 	return 0;
@@ -2263,7 +2412,7 @@ static int rf_2a4m1_cfg_set_default_key(struct wiphy *wiphy,
 	/* This silicon has one default-key slot. The call writes no register.
 	 * The line still names the group WCID TX key id after the call. */
 	if (ndev->ieee80211_ptr &&
-	    ndev->ieee80211_ptr->iftype == NL80211_IFTYPE_AP) {
+	    rf_2a4m1_iftype_is_ap(ndev->ieee80211_ptr->iftype)) {
 		rf_2a4m1_ap_keyop_reset(dev);
 		rf_2a4m1_ap_keyop_log(dev, "set_default_key", key_index);
 	}
@@ -2283,7 +2432,7 @@ static int rf_2a4m1_cfg_set_default_mgmt_key(struct wiphy *wiphy,
 	rf_2a4m1_ap_keyop_reset(dev);
 	ret = rf_2a4m1_ap_set_default_mgmt_key(dev, key_index);
 	if (ndev->ieee80211_ptr &&
-	    ndev->ieee80211_ptr->iftype == NL80211_IFTYPE_AP)
+	    rf_2a4m1_iftype_is_ap(ndev->ieee80211_ptr->iftype))
 		rf_2a4m1_ap_keyop_log(dev, "set_default_mgmt_key", key_index);
 	return ret;
 }
@@ -2298,17 +2447,22 @@ static int rf_2a4m1_cfg_change_iface(struct wiphy *wiphy,
 	if (type != NL80211_IFTYPE_STATION &&
 	    type != NL80211_IFTYPE_AP &&
 	    type != NL80211_IFTYPE_MONITOR &&
-	    type != NL80211_IFTYPE_ADHOC)
+	    type != NL80211_IFTYPE_ADHOC &&
+	    type != NL80211_IFTYPE_MESH_POINT &&
+	    type != NL80211_IFTYPE_P2P_CLIENT &&
+	    type != NL80211_IFTYPE_P2P_GO)
 		return -EOPNOTSUPP;
-	if (params && params->use_4addr > 0 && type != NL80211_IFTYPE_STATION)
+	if (params && params->use_4addr > 0 && !rf_2a4m1_iftype_is_sta(type))
 		return -EOPNOTSUPP;
 	rf_2a4m1_roc_cancel_all(dev);
 	if (type != NL80211_IFTYPE_ADHOC)
 		rf_2a4m1_ibss_stop(dev);
+	if (type != NL80211_IFTYPE_MESH_POINT)
+		rf_2a4m1_mesh_stop(dev);
 	ndev->ieee80211_ptr->iftype = type;
 	if (params && params->use_4addr >= 0)
 		dev->wdev.use_4addr = (params->use_4addr != 0);
-	else if (type != NL80211_IFTYPE_STATION)
+	else if (!rf_2a4m1_iftype_is_sta(type))
 		dev->wdev.use_4addr = false;
 	ndev->type = (type == NL80211_IFTYPE_MONITOR) ?
 		ARPHRD_IEEE80211_RADIOTAP : ARPHRD_ETHER;
@@ -2466,10 +2620,82 @@ static int rf_2a4m1_ap_fill_sta(struct rf_2a4m1_dev *dev, int idx,
 			       struct station_info *sinfo)
 {
 	unsigned long last = READ_ONCE(dev->ap_sta_last_rx[idx]);
+	unsigned long assoc = READ_ONCE(dev->ap_sta_assoc_jif[idx]);
 
 	sinfo->filled = 0;
 	sinfo->inactive_time = jiffies_to_msecs(jiffies - last);
 	sinfo->filled |= BIT_ULL(NL80211_STA_INFO_INACTIVE_TIME);
+	if (assoc) {
+		sinfo->connected_time =
+			jiffies_to_msecs(jiffies - assoc) / 1000u;
+		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_CONNECTED_TIME);
+	}
+	if (idx >= 0 && idx < RF_2A4M1_AIRTIME_MAX_STAS) {
+		u64 tx_us = 0, rx_us = 0;
+		u64 rx_pkts, rx_bytes, tx_pkts, tx_bytes;
+		u16 wt = 0;
+		s8 rssi;
+		bool rssi_ok, rxr_ok, txr_ok, rx_sgi, tx_sgi;
+		u8 rx_phy, rx_mcs, rx_bw, tx_phy, tx_mcs, tx_bw;
+		int ac;
+
+		spin_lock_bh(&dev->ap_airtime_lock);
+		if (dev->ap_airtime.stas[idx].in_use) {
+			wt = dev->ap_airtime.stas[idx].weight;
+			for (ac = 0; ac < RF_2A4M1_AIRTIME_NUM_AC; ac++) {
+				tx_us += dev->ap_airtime.stas[idx].tx_airtime_us[ac];
+				rx_us += dev->ap_airtime.stas[idx].rx_airtime_us[ac];
+			}
+		}
+		rssi_ok = dev->ap_sta_rssi_valid[idx];
+		rssi = dev->ap_sta_rssi[idx];
+		rx_pkts = dev->ap_sta_rx_packets[idx];
+		rx_bytes = dev->ap_sta_rx_bytes[idx];
+		tx_pkts = dev->ap_sta_tx_packets[idx];
+		tx_bytes = dev->ap_sta_tx_bytes[idx];
+		rxr_ok = dev->ap_sta_rxrate_valid[idx];
+		rx_phy = dev->ap_sta_rx_phy[idx];
+		rx_mcs = dev->ap_sta_rx_mcs[idx];
+		rx_bw = dev->ap_sta_rx_bw[idx];
+		rx_sgi = dev->ap_sta_rx_sgi[idx];
+		txr_ok = dev->ap_sta_txrate_valid[idx];
+		tx_phy = dev->ap_sta_tx_phy[idx];
+		tx_mcs = dev->ap_sta_tx_mcs[idx];
+		tx_bw = dev->ap_sta_tx_bw[idx];
+		tx_sgi = dev->ap_sta_tx_sgi[idx];
+		spin_unlock_bh(&dev->ap_airtime_lock);
+
+		sinfo->rx_packets = (u32)rx_pkts;
+		sinfo->rx_bytes = rx_bytes;
+		sinfo->tx_packets = (u32)tx_pkts;
+		sinfo->tx_bytes = tx_bytes;
+		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_RX_PACKETS) |
+				 BIT_ULL(NL80211_STA_INFO_RX_BYTES64) |
+				 BIT_ULL(NL80211_STA_INFO_TX_PACKETS) |
+				 BIT_ULL(NL80211_STA_INFO_TX_BYTES64);
+		if (rssi_ok) {
+			sinfo->signal = rssi;
+			sinfo->filled |= BIT_ULL(NL80211_STA_INFO_SIGNAL);
+		}
+		if (rxr_ok) {
+			rf_2a4m1_fill_rate(&sinfo->rxrate, rx_phy, rx_mcs,
+					   rx_bw, rx_sgi);
+			sinfo->filled |= BIT_ULL(NL80211_STA_INFO_RX_BITRATE);
+		}
+		if (txr_ok) {
+			rf_2a4m1_fill_rate(&sinfo->txrate, tx_phy, tx_mcs,
+					   tx_bw, tx_sgi);
+			sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_BITRATE);
+		}
+		if (wt) {
+			sinfo->airtime_weight = wt;
+			sinfo->filled |= BIT_ULL(NL80211_STA_INFO_AIRTIME_WEIGHT);
+			sinfo->tx_duration = tx_us;
+			sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_DURATION);
+			sinfo->rx_duration = rx_us;
+			sinfo->filled |= BIT_ULL(NL80211_STA_INFO_RX_DURATION);
+		}
+	}
 	return 0;
 }
 
@@ -2487,6 +2713,30 @@ static int rf_2a4m1_ap_find_sta(struct rf_2a4m1_dev *dev, const u8 *mac)
 	return -1;
 }
 
+static int rf_2a4m1_mesh_fill_sta(const struct rf_2a4m1_mesh_peer *p,
+				  struct station_info *sinfo)
+{
+	u8 plink = NL80211_PLINK_LISTEN;
+
+	switch (p->state) {
+	case RF_2A4M1_MESH_MPM_OPN_SNT:  plink = NL80211_PLINK_OPN_SNT; break;
+	case RF_2A4M1_MESH_MPM_OPN_RCVD: plink = NL80211_PLINK_OPN_RCVD; break;
+	case RF_2A4M1_MESH_MPM_CNF_RCVD: plink = NL80211_PLINK_CNF_RCVD; break;
+	case RF_2A4M1_MESH_MPM_ESTAB:    plink = NL80211_PLINK_ESTAB; break;
+	case RF_2A4M1_MESH_MPM_HOLDING:  plink = NL80211_PLINK_HOLDING; break;
+	default:                         plink = NL80211_PLINK_LISTEN; break;
+	}
+	sinfo->filled = BIT_ULL(NL80211_STA_INFO_PLINK_STATE) |
+			BIT_ULL(NL80211_STA_INFO_LLID);
+	sinfo->plink_state = plink;
+	sinfo->llid = p->local_link_id;
+	if (p->have_peer_link_id) {
+		sinfo->plid = p->peer_link_id;
+		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_PLID);
+	}
+	return 0;
+}
+
 static int rf_2a4m1_cfg_get_station(struct wiphy *wiphy,
 				    rf_2a4m1_cfg_dev *cdev,
 				    const u8 *mac,
@@ -2496,13 +2746,30 @@ static int rf_2a4m1_cfg_get_station(struct wiphy *wiphy,
 	struct rf_2a4m1_dev *dev = rf_2a4m1_from_wiphy(wiphy);
 	int idx;
 
+	if (ndev && ndev->ieee80211_ptr &&
+	    ndev->ieee80211_ptr->iftype == NL80211_IFTYPE_MESH_POINT) {
+		int i, ret = -ENOENT;
+
+		mutex_lock(&dev->mesh_lock);
+		for (i = 0; i < RF_2A4M1_MESH_MAX_PEERS; i++) {
+			if (dev->mesh_peer_used[i] &&
+			    ether_addr_equal(dev->mesh_peers[i].peer.a, mac)) {
+				ret = rf_2a4m1_mesh_fill_sta(&dev->mesh_peers[i],
+							     sinfo);
+				break;
+			}
+		}
+		mutex_unlock(&dev->mesh_lock);
+		return ret;
+	}
+
 	/*
 	 * AP mode used to fall through to the managed-STA lookup and return
 	 * -ENOENT. hostapd treats that as a lost driver entry and
 	 * disassociates the station for inactivity.
 	 */
 	if (ndev && ndev->ieee80211_ptr &&
-	    ndev->ieee80211_ptr->iftype == NL80211_IFTYPE_AP) {
+	    rf_2a4m1_iftype_is_ap(ndev->ieee80211_ptr->iftype)) {
 		idx = rf_2a4m1_ap_find_sta(dev, mac);
 		if (idx < 0)
 			return -ENOENT;
@@ -2532,7 +2799,27 @@ static int rf_2a4m1_cfg_dump_station(struct wiphy *wiphy,
 	int i, n = 0;
 
 	if (ndev && ndev->ieee80211_ptr &&
-	    ndev->ieee80211_ptr->iftype == NL80211_IFTYPE_AP) {
+	    ndev->ieee80211_ptr->iftype == NL80211_IFTYPE_MESH_POINT) {
+		int ret = -ENOENT;
+
+		mutex_lock(&dev->mesh_lock);
+		for (i = 0; i < RF_2A4M1_MESH_MAX_PEERS; i++) {
+			if (!dev->mesh_peer_used[i])
+				continue;
+			if (n == idx) {
+				ether_addr_copy(mac, dev->mesh_peers[i].peer.a);
+				ret = rf_2a4m1_mesh_fill_sta(&dev->mesh_peers[i],
+							     sinfo);
+				break;
+			}
+			n++;
+		}
+		mutex_unlock(&dev->mesh_lock);
+		return ret;
+	}
+
+	if (ndev && ndev->ieee80211_ptr &&
+	    rf_2a4m1_iftype_is_ap(ndev->ieee80211_ptr->iftype)) {
 		for (i = 0; i < RF_2A4M1_AP_STA_MAX; i++) {
 			if (!dev->ap_sta_used[i])
 				continue;
@@ -2560,7 +2847,7 @@ static int rf_2a4m1_cfg_start_ap(struct wiphy *wiphy, struct net_device *ndev,
 
 	(void)wiphy;
 	if (!ndev->ieee80211_ptr ||
-	    ndev->ieee80211_ptr->iftype != NL80211_IFTYPE_AP)
+	    !rf_2a4m1_iftype_is_ap(ndev->ieee80211_ptr->iftype))
 		return -EOPNOTSUPP;
 	rf_2a4m1_scan_stop(dev);	/* a sweep would leave the AP on its last channel */
 	return rf_2a4m1_ap_start(dev, ndev, settings);
@@ -2626,14 +2913,20 @@ static int rf_2a4m1_cfg_set_wiphy_params(struct wiphy *wiphy,
 #endif
 	if (!dev)
 		return -EINVAL;
-	if (changed & WIPHY_PARAM_RTS_THRESHOLD)
+	if ((changed & WIPHY_PARAM_FRAG_THRESHOLD) &&
+	    wiphy->frag_threshold != (u32)-1 &&
+	    wiphy->frag_threshold < 2346u)
+		return -EOPNOTSUPP;
+	if (changed & WIPHY_PARAM_RTS_THRESHOLD) {
 		dev->rts_threshold = wiphy->rts_threshold;
+		rf_2a4m1_usb_apply_rts_threshold(dev, dev->rts_threshold);
+	}
 	if (changed & WIPHY_PARAM_FRAG_THRESHOLD)
 		dev->frag_threshold = wiphy->frag_threshold;
 	return 0;
 }
 
-static void rf_2a4m1_sta_tx_null_pm(struct rf_2a4m1_dev *dev, bool ps)
+void rf_2a4m1_sta_tx_null_pm(struct rf_2a4m1_dev *dev, bool ps)
 {
 	u8 null_f[24];
 
@@ -2819,6 +3112,16 @@ static int rf_2a4m1_cfg_stop_ap(struct wiphy *wiphy, struct net_device *ndev)
 	return rf_2a4m1_ap_stop(dev);
 }
 
+static inline const struct ieee80211_ht_cap *
+rf_2a4m1_sta_ht_capa(const struct station_parameters *params)
+{
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 0, 0)
+	return params ? params->link_sta_params.ht_capa : NULL;
+#else
+	return params ? params->ht_capa : NULL;
+#endif
+}
+
 static int rf_2a4m1_cfg_add_station(struct wiphy *wiphy,
 				    rf_2a4m1_cfg_dev *cdev, const u8 *mac,
 				    struct station_parameters *params)
@@ -2836,6 +3139,14 @@ static int rf_2a4m1_cfg_add_station(struct wiphy *wiphy,
 	 * power save cannot work at all. */
 	if (params && params->aid)
 		rf_2a4m1_ap_sta_aid(dev, mac, params->aid);
+	if (params && params->airtime_weight)
+		rf_2a4m1_ap_sta_airtime_weight(dev, mac, params->airtime_weight);
+	if (params)
+		rf_2a4m1_ap_sta_caps(
+			dev, mac,
+			!!(params->sta_flags_mask & BIT(NL80211_STA_FLAG_WME)),
+			!!(params->sta_flags_set & BIT(NL80211_STA_FLAG_WME)),
+			rf_2a4m1_sta_ht_capa(params));
 	return 0;
 }
 
@@ -2863,7 +3174,7 @@ static int rf_2a4m1_cfg_change_station(struct wiphy *wiphy,
 	(void)wiphy;
 	/* wpa_supplicant also sends SET_STATION for the AP it joined. That peer lives in the
 	 * station WCID; giving it an AP slot would put one MAC in two WCIDs. */
-	if (ndev->ieee80211_ptr->iftype != NL80211_IFTYPE_AP)
+	if (!rf_2a4m1_iftype_is_ap(ndev->ieee80211_ptr->iftype))
 		return 0;
 	/* ap_slot reuses the WCID when this MAC is already installed. */
 	ret = rf_2a4m1_ap_add_sta(dev, mac);
@@ -2871,6 +3182,14 @@ static int rf_2a4m1_cfg_change_station(struct wiphy *wiphy,
 		return ret;
 	if (params && params->aid)
 		rf_2a4m1_ap_sta_aid(dev, mac, params->aid);
+	if (params && params->airtime_weight)
+		rf_2a4m1_ap_sta_airtime_weight(dev, mac, params->airtime_weight);
+	if (params)
+		rf_2a4m1_ap_sta_caps(
+			dev, mac,
+			!!(params->sta_flags_mask & BIT(NL80211_STA_FLAG_WME)),
+			!!(params->sta_flags_set & BIT(NL80211_STA_FLAG_WME)),
+			rf_2a4m1_sta_ht_capa(params));
 	return 0;
 }
 
@@ -3162,7 +3481,7 @@ void rf_2a4m1_ap_rx_mgmt(struct rf_2a4m1_dev *dev, const u8 *frame, u16 len,
 	if (!dev || !dev->ap_up || !dev->ndev || !frame || len < 24)
 		return;
 	wdev = dev->ndev->ieee80211_ptr;
-	if (!wdev || wdev->iftype != NL80211_IFTYPE_AP)
+	if (!wdev || !rf_2a4m1_iftype_is_ap(wdev->iftype))
 		return;
 	sub = (frame[0] >> 4) & 0xf;
 	ch = dev->cur_channel;
@@ -3249,7 +3568,7 @@ static void rf_2a4m1_note_mgmt_stypes(struct wireless_dev *wdev, u32 stypes)
 	struct rf_2a4m1_dev *dev = rf_2a4m1_from_ndev(wdev->netdev);
 
 	dev->ap_mgmt_stypes = stypes;
-	if (wdev->iftype == NL80211_IFTYPE_AP && dev->ap_up)
+	if (rf_2a4m1_iftype_is_ap(wdev->iftype) && dev->ap_up)
 		rf_2a4m1_ap_open_rx_filter(dev, stypes);
 	else
 		dev_info(dev->dev, "ap mgmt reg stypes=0x%08x ap_up=%d\n",
@@ -3294,7 +3613,7 @@ void rf_2a4m1_sme_action_rx_cb(void *ctx, const u8 *hdr, const u8 *body,
 	if (!dev || !dev->ndev || !hdr || !body || len == 0)
 		return;
 	wdev = dev->ndev->ieee80211_ptr;
-	if (!wdev || wdev->iftype != NL80211_IFTYPE_STATION)
+	if (!wdev || !rf_2a4m1_iftype_is_sta(wdev->iftype))
 		return;
 	if (!(READ_ONCE(dev->ap_mgmt_stypes) & BIT(IEEE80211_STYPE_ACTION >> 4)))
 		return;
@@ -3325,7 +3644,7 @@ void rf_2a4m1_sta_rx_mgmt(struct rf_2a4m1_dev *dev, const u8 *frame, u16 len,
 	if (!dev || !dev->ndev || !frame || len < 24)
 		return;
 	wdev = dev->ndev->ieee80211_ptr;
-	if (!wdev || wdev->iftype != NL80211_IFTYPE_STATION)
+	if (!wdev || !rf_2a4m1_iftype_is_sta(wdev->iftype))
 		return;
 	sub = (frame[0] >> 4) & 0x0f;
 	if (!(READ_ONCE(dev->ap_mgmt_stypes) & (1u << sub)))
@@ -3363,8 +3682,8 @@ static int rf_2a4m1_mgmt_tx(struct wireless_dev *wdev,
 
 	if (!wdev || !wdev->netdev || !params || !params->buf)
 		return -EINVAL;
-	is_sta = (wdev->iftype == NL80211_IFTYPE_STATION);
-	if (wdev->iftype != NL80211_IFTYPE_AP && !is_sta)
+	is_sta = rf_2a4m1_iftype_is_sta(wdev->iftype);
+	if (!rf_2a4m1_iftype_is_ap(wdev->iftype) && !is_sta)
 		return -EOPNOTSUPP;
 	if (params->len < 24 || params->len > 2048)
 		return -EINVAL;
@@ -3562,7 +3881,16 @@ static const struct ieee80211_txrx_stypes rf_2a4m1_mgmt_stypes[NUM_NL80211_IFTYP
 		.rx = BIT(IEEE80211_STYPE_ACTION >> 4) |
 		      BIT(IEEE80211_STYPE_PROBE_REQ >> 4),
 	},
+	[NL80211_IFTYPE_P2P_CLIENT] = {
+		.tx = 0xffff,
+		.rx = BIT(IEEE80211_STYPE_ACTION >> 4) |
+		      BIT(IEEE80211_STYPE_PROBE_REQ >> 4),
+	},
 	[NL80211_IFTYPE_AP] = {
+		.tx = 0xffff,
+		.rx = (u16)RF_2A4M1_AP_RX_STYPE_MASK,
+	},
+	[NL80211_IFTYPE_P2P_GO] = {
 		.tx = 0xffff,
 		.rx = (u16)RF_2A4M1_AP_RX_STYPE_MASK,
 	},
@@ -3575,8 +3903,16 @@ static int rf_2a4m1_cfg_set_power_mgmt(struct wiphy *wiphy,
 	struct rf_2a4m1_dev *dev = rf_2a4m1_from_wiphy(wiphy);
 
 	(void)ndev;
-	dev->ps_enabled = enabled;
-	dev->ps_timeout = timeout;
+	WRITE_ONCE(dev->ps_enabled, enabled);
+	WRITE_ONCE(dev->ps_timeout, timeout);
+	if (!enabled && READ_ONCE(dev->sta_in_ps) && dev->sta_linked) {
+		rf_2a4m1_sta_tx_null_pm(dev, false);
+		WRITE_ONCE(dev->sta_in_ps, false);
+	} else if (enabled && dev->sta_linked && !READ_ONCE(dev->sta_in_ps) &&
+		   timeout == 0 && !dev->roc_active && !dev->scan_req) {
+		rf_2a4m1_sta_tx_null_pm(dev, true);
+		WRITE_ONCE(dev->sta_in_ps, true);
+	}
 	dev_dbg(dev->dev, "power_mgmt: enabled=%d timeout=%d\n", enabled, timeout);
 	return 0;
 }
@@ -3710,6 +4046,7 @@ static int rf_2a4m1_cfg_dump_survey(struct wiphy *wiphy,
 	struct rf_2a4m1_dev *dev = rf_2a4m1_from_wiphy(wiphy);
 	struct ieee80211_supported_band *sband = wiphy->bands[NL80211_BAND_2GHZ];
 	struct ieee80211_channel *chan;
+	const struct rf_2a4m1_channel_survey *s;
 
 	(void)ndev;
 	if (!sband || idx < 0 || idx >= (int)sband->n_channels)
@@ -3717,12 +4054,31 @@ static int rf_2a4m1_cfg_dump_survey(struct wiphy *wiphy,
 	chan = &sband->channels[idx];
 	memset(survey, 0, sizeof(*survey));
 	survey->channel = chan;
-	survey->filled = SURVEY_INFO_NOISE_DBM;
-	survey->noise = -92;
-	if (dev->cur_channel > 0 && chan->hw_value == dev->cur_channel) {
-		survey->filled |= SURVEY_INFO_IN_USE | SURVEY_INFO_TIME;
-		survey->time = jiffies_to_msecs(jiffies);
+	spin_lock_bh(&dev->survey_lock);
+	s = rf_2a4m1_survey_get(&dev->survey, (u16)chan->center_freq);
+	if (s) {
+		if (s->time_active_ms) {
+			survey->time = s->time_active_ms;
+			survey->filled |= SURVEY_INFO_TIME;
+			survey->time_busy = s->time_busy_ms;
+			survey->filled |= SURVEY_INFO_TIME_BUSY;
+		}
+		if (s->time_rx_ms) {
+			survey->time_rx = s->time_rx_ms;
+			survey->filled |= SURVEY_INFO_TIME_RX;
+		}
+		if (s->time_tx_ms) {
+			survey->time_tx = s->time_tx_ms;
+			survey->filled |= SURVEY_INFO_TIME_TX;
+		}
+		if (s->have_noise) {
+			survey->noise = s->noise_dbm;
+			survey->filled |= SURVEY_INFO_NOISE_DBM;
+		}
 	}
+	spin_unlock_bh(&dev->survey_lock);
+	if (dev->cur_channel > 0 && chan->hw_value == dev->cur_channel)
+		survey->filled |= SURVEY_INFO_IN_USE;
 	return 0;
 }
 
@@ -3753,6 +4109,8 @@ static const char rf_2a4m1_ethtool_stat_names[][ETH_GSTRING_LEN] = {
 	"rx_ba_dup",
 	"rx_ba_timeout",
 	"rx_ba_evict",
+	"ap_tx_airtime_us",
+	"ap_rx_airtime_us",
 };
 
 static void rf_2a4m1_ethtool_get_drvinfo(struct net_device *ndev,
@@ -3820,6 +4178,10 @@ static void rf_2a4m1_ethtool_get_stats(struct net_device *ndev,
 	data[i++] = (u64)(u32)atomic_read(&dev->rx_ba_dup);
 	data[i++] = (u64)(u32)atomic_read(&dev->rx_ba_timeout);
 	data[i++] = (u64)(u32)atomic_read(&dev->rx_ba_evict);
+	spin_lock_bh(&dev->ap_airtime_lock);
+	data[i++] = (u64)dev->ap_airtime.total_tx_us;
+	data[i++] = (u64)dev->ap_airtime.total_rx_us;
+	spin_unlock_bh(&dev->ap_airtime_lock);
 }
 
 static int rf_2a4m1_cfg_set_pmksa(struct wiphy *wiphy,
@@ -4173,7 +4535,7 @@ static int rf_2a4m1_cfg_tdls_mgmt(struct wiphy *wiphy, struct net_device *ndev,
 	if (!dev || !ndev || !peer)
 		return -EINVAL;
 	if (!ndev->ieee80211_ptr ||
-	    ndev->ieee80211_ptr->iftype != NL80211_IFTYPE_STATION ||
+	    !rf_2a4m1_iftype_is_sta(ndev->ieee80211_ptr->iftype) ||
 	    !dev->sta_linked)
 		return -ENOTCONN;
 	if (len > 1400)
@@ -4276,17 +4638,45 @@ static const struct wiphy_wowlan_support rf_2a4m1_wowlan_support = {
 	.flags = WIPHY_WOWLAN_DISCONNECT |
 		 WIPHY_WOWLAN_MAGIC_PKT |
 		 WIPHY_WOWLAN_EAP_IDENTITY_REQ |
-		 WIPHY_WOWLAN_4WAY_HANDSHAKE,
+		 WIPHY_WOWLAN_4WAY_HANDSHAKE |
+		 WIPHY_WOWLAN_SUPPORTS_GTK_REKEY |
+		 WIPHY_WOWLAN_GTK_REKEY_FAILURE,
 	.n_patterns = RF_2A4M1_FW_WOW_MAX_PATTERNS,
 	.pattern_min_len = 1,
 	.pattern_max_len = RF_2A4M1_FW_WOW_MAX_PAT_LEN,
 	.max_pkt_offset = 64,
 };
 
+static int rf_2a4m1_cfg_set_rekey_data(struct wiphy *wiphy,
+				       struct net_device *ndev,
+				       struct cfg80211_gtk_rekey_data *data)
+{
+	struct rf_2a4m1_dev *dev = rf_2a4m1_from_wiphy(wiphy);
+
+	(void)ndev;
+	if (!dev || !data || !data->kek || !data->kck || !data->replay_ctr)
+		return -EINVAL;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)
+	/* Firmware WoWLAN rekey wire format (FW_WOW_CFG_KEY_LEN) is 128-bit KEK/KCK. */
+	if (data->kek_len != 16 || data->kck_len != 16)
+		return -EOPNOTSUPP;
+#endif
+	spin_lock_bh(&dev->wow_lock);
+	memcpy(dev->wow_kek, data->kek, 16);
+	memcpy(dev->wow_kck, data->kck, 16);
+	dev->wow_replay_ctr = get_unaligned_be64(data->replay_ctr);
+	dev->wow_rekey_valid = true;
+	spin_unlock_bh(&dev->wow_lock);
+	return 0;
+}
+
 static int rf_2a4m1_cfg_suspend(struct wiphy *wiphy,
 				struct cfg80211_wowlan *wow)
 {
 	struct rf_2a4m1_dev *dev = rf_2a4m1_from_wiphy(wiphy);
+	struct rf_2a4m1_fw_ctrl_wow_pmf pmf;
+	u8 igtk_buf[16], bigtk_buf[16];
+	bool mfp_active = false, have_pmf = false;
 	u32 trigs = 0;
 	int i;
 
@@ -4295,9 +4685,43 @@ static int rf_2a4m1_cfg_suspend(struct wiphy *wiphy,
 	if (!wow) {
 		spin_lock_bh(&dev->wow_lock);
 		rf_2a4m1_fw_wow_pat_disarm(&dev->wow);
+		memzero_explicit(dev->wow_cfg_buf, sizeof(dev->wow_cfg_buf));
+		dev->wow_cfg_len = 0;
 		spin_unlock_bh(&dev->wow_lock);
 		return 0;
 	}
+	/* Snapshot SME PMF state under sme_lock before taking wow_lock (spinlock).
+	 * FW_CMD_WOW_CONFIG only carries 16-byte BIP-CMAC-128 IGTK/BIGTK. */
+	memset(&pmf, 0, sizeof(pmf));
+	memset(igtk_buf, 0, sizeof(igtk_buf));
+	memset(bigtk_buf, 0, sizeof(bigtk_buf));
+	mutex_lock(&dev->sme_lock);
+	mfp_active = dev->sme.mfp_active;
+	if (mfp_active && dev->sme.igtk.installed &&
+	    (dev->sme.igtk.suite == 0 ||
+	     dev->sme.igtk.suite == RF_2A4M1_PMF_BIP_CMAC128) &&
+	    (dev->sme.igtk.key_len == 0 || dev->sme.igtk.key_len == 16)) {
+		pmf.mfp_active = 1u;
+		memcpy(igtk_buf, dev->sme.igtk.rf_2a4m1_key, sizeof(igtk_buf));
+		pmf.igtk = igtk_buf;
+		pmf.igtk_keyid = dev->sme.igtk.key_id;
+		pmf.igtk_ipn = dev->sme.igtk.ipn_rx;
+		if (dev->sme.bigtk.installed &&
+		    (dev->sme.bigtk.suite == 0 ||
+		     dev->sme.bigtk.suite == RF_2A4M1_PMF_BIP_CMAC128) &&
+		    (dev->sme.bigtk.key_len == 0 ||
+		     dev->sme.bigtk.key_len == 16)) {
+			pmf.beacon_prot = 1u;
+			memcpy(bigtk_buf, dev->sme.bigtk.rf_2a4m1_key,
+			       sizeof(bigtk_buf));
+			pmf.bigtk = bigtk_buf;
+			pmf.bigtk_keyid = dev->sme.bigtk.key_id;
+			pmf.bigtk_ipn = dev->sme.bigtk.ipn_rx;
+		}
+		have_pmf = true;
+	}
+	mutex_unlock(&dev->sme_lock);
+
 	spin_lock_bh(&dev->wow_lock);
 	rf_2a4m1_fw_wow_pat_init(&dev->wow,
 				 dev->ndev ? dev->ndev->dev_addr : dev->macaddr.a);
@@ -4309,6 +4733,22 @@ static int rf_2a4m1_cfg_suspend(struct wiphy *wiphy,
 		trigs |= RF_2A4M1_FW_WOW_TRIG_EAP_IDENT_REQ;
 	if (wow->four_way_handshake)
 		trigs |= RF_2A4M1_FW_WOW_TRIG_4WAY_HANDSHAKE;
+	if (wow->gtk_rekey_failure)
+		trigs |= RF_2A4M1_FW_WOW_TRIG_GTK_REKEY_FAIL;
+	if (dev->wow_rekey_valid) {
+		u8 akm = mfp_active ? 1u /* FW_WOW_AKM_CMAC */ : 0u;
+
+		dev->wow_cfg_len = 0;
+		if (rf_2a4m1_fw_ctrl_wow_config_build(
+			    dev->wow_kck, dev->wow_kek, akm, 0u /* CCMP128 */,
+			    dev->wow_replay_ctr, have_pmf ? &pmf : NULL,
+			    dev->wow_cfg_buf, sizeof(dev->wow_cfg_buf),
+			    &dev->wow_cfg_len) != 0) {
+			memzero_explicit(dev->wow_cfg_buf,
+					 sizeof(dev->wow_cfg_buf));
+			dev->wow_cfg_len = 0;
+		}
+	}
 	if (wow->n_patterns > 0 && wow->patterns) {
 		trigs |= RF_2A4M1_FW_WOW_TRIG_PATTERNS;
 		for (i = 0; i < wow->n_patterns &&
@@ -4322,6 +4762,9 @@ static int rf_2a4m1_cfg_suspend(struct wiphy *wiphy,
 	}
 	rf_2a4m1_fw_wow_pat_arm(&dev->wow, trigs);
 	spin_unlock_bh(&dev->wow_lock);
+	memzero_explicit(igtk_buf, sizeof(igtk_buf));
+	memzero_explicit(bigtk_buf, sizeof(bigtk_buf));
+	memzero_explicit(&pmf, sizeof(pmf));
 	if (dev->udev && trigs)
 		device_set_wakeup_enable(&dev->udev->dev, true);
 	return 0;
@@ -4335,6 +4778,8 @@ static int rf_2a4m1_cfg_resume(struct wiphy *wiphy)
 		return -EINVAL;
 	spin_lock_bh(&dev->wow_lock);
 	rf_2a4m1_fw_wow_pat_disarm(&dev->wow);
+	memzero_explicit(dev->wow_cfg_buf, sizeof(dev->wow_cfg_buf));
+	dev->wow_cfg_len = 0;
 	spin_unlock_bh(&dev->wow_lock);
 	return 0;
 }
@@ -4486,13 +4931,823 @@ static int rf_2a4m1_cfg_leave_ibss(struct wiphy *wiphy, struct net_device *ndev)
 	return 0;
 }
 
+static void rf_2a4m1_mesh_tx_action_body(struct rf_2a4m1_dev *dev,
+					 const u8 *da, const u8 *body,
+					 size_t body_len)
+{
+	u8 frame[192];
+
+	if (!dev || !da || !body || !body_len || 24 + body_len > sizeof(frame))
+		return;
+	memset(frame, 0, 24);
+	frame[0] = IEEE80211_FTYPE_MGMT | IEEE80211_STYPE_ACTION;
+	ether_addr_copy(frame + 4, da);
+	ether_addr_copy(frame + 10, dev->ndev ? dev->ndev->dev_addr : dev->macaddr.a);
+	ether_addr_copy(frame + 16, dev->ndev ? dev->ndev->dev_addr : dev->macaddr.a);
+	memcpy(frame + 24, body, body_len);
+	(void)rf_2a4m1_ap_mgmt_submit(dev, frame, 24 + body_len, false);
+}
+
+static void rf_2a4m1_mesh_stop(struct rf_2a4m1_dev *dev)
+{
+	int i;
+
+	if (!dev)
+		return;
+	cancel_delayed_work_sync(&dev->mesh_bcn_work);
+	cancel_work_sync(&dev->mesh_preq_work);
+	mutex_lock(&dev->mesh_lock);
+	if (dev->mesh_joined) {
+		for (i = 0; i < RF_2A4M1_MESH_MAX_PEERS; i++) {
+			if (dev->mesh_peer_used[i]) {
+				u8 body[96];
+				size_t blen = rf_2a4m1_mesh_mpm_close(
+					&dev->mesh_peers[i],
+					55u /* MESH_CLOSE_CLOSE_RCVD */,
+					body, sizeof(body));
+				if (blen > 0)
+					rf_2a4m1_mesh_tx_action_body(
+						dev, dev->mesh_peers[i].peer.a,
+						body, blen);
+				dev->mesh_peer_used[i] = false;
+			}
+		}
+		WRITE_ONCE(dev->mesh_joined, false);
+		spin_lock_bh(&dev->mesh_path_lock);
+		rf_2a4m1_mesh_path_table_init(&dev->mesh_hwmp.table);
+		dev->mesh_path_gen++;
+		spin_unlock_bh(&dev->mesh_path_lock);
+		if (dev->ndev)
+			netif_carrier_off(dev->ndev);
+	}
+	mutex_unlock(&dev->mesh_lock);
+}
+
+void rf_2a4m1_mesh_bcn_work(struct work_struct *w)
+{
+	struct rf_2a4m1_dev *dev =
+		container_of(to_delayed_work(w), struct rf_2a4m1_dev, mesh_bcn_work);
+	u8 bcn[160];
+	size_t o = 0, n;
+	u16 bi = 100;
+
+	if (!dev || dev->state == RF_2A4M1_STATE_REMOVING)
+		return;
+	mutex_lock(&dev->mesh_lock);
+	if (!dev->mesh_joined) {
+		mutex_unlock(&dev->mesh_lock);
+		return;
+	}
+	bi = dev->mesh_beacon_int ? dev->mesh_beacon_int : 100;
+	dev->mesh_tsf_us += (u64)bi * 1024u;
+	{
+		u8 estab = 0;
+		int pi;
+
+		for (pi = 0; pi < RF_2A4M1_MESH_MAX_PEERS; pi++)
+			if (dev->mesh_peer_used[pi] &&
+			    dev->mesh_peers[pi].state == RF_2A4M1_MESH_MPM_ESTAB)
+				estab++;
+		dev->mesh_cfg.formation_info = (u8)((estab & 0x3fu) << 1);
+	}
+
+	memset(bcn, 0, sizeof(bcn));
+	bcn[0] = IEEE80211_FTYPE_MGMT | IEEE80211_STYPE_BEACON;
+	eth_broadcast_addr(bcn + 4);
+	ether_addr_copy(bcn + 10, dev->ndev ? dev->ndev->dev_addr : dev->macaddr.a);
+	ether_addr_copy(bcn + 16, dev->ndev ? dev->ndev->dev_addr : dev->macaddr.a);
+	put_unaligned_le64(dev->mesh_tsf_us, bcn + 24);
+	put_unaligned_le16(bi, bcn + 32);
+	put_unaligned_le16(0, bcn + 34);
+	o = 36;
+	/* Wildcard SSID (len 0) per IEEE 802.11s §14.2.2 */
+	bcn[o++] = WLAN_EID_SSID;
+	bcn[o++] = 0;
+	bcn[o++] = WLAN_EID_SUPP_RATES;
+	bcn[o++] = 8;
+	bcn[o++] = 0x82; bcn[o++] = 0x84; bcn[o++] = 0x8b; bcn[o++] = 0x96;
+	bcn[o++] = 0x0c; bcn[o++] = 0x18; bcn[o++] = 0x30; bcn[o++] = 0x6c;
+	bcn[o++] = WLAN_EID_DS_PARAMS;
+	bcn[o++] = 1;
+	bcn[o++] = dev->mesh_channel;
+	n = rf_2a4m1_mesh_id_build(bcn + o, sizeof(bcn) - o, &dev->mesh_id);
+	o += n;
+	n = rf_2a4m1_mesh_config_build(bcn + o, sizeof(bcn) - o, &dev->mesh_cfg);
+	o += n;
+	mutex_unlock(&dev->mesh_lock);
+
+	(void)rf_2a4m1_ap_mgmt_submit(dev, bcn, o, true);
+	if (READ_ONCE(dev->mesh_joined) && dev->state != RF_2A4M1_STATE_REMOVING)
+		schedule_delayed_work(&dev->mesh_bcn_work,
+				      msecs_to_jiffies(max_t(u16, bi, 50)));
+}
+
+static int rf_2a4m1_mesh_peer_slot_locked(struct rf_2a4m1_dev *dev,
+					  const u8 *peer_mac, bool create)
+{
+	int i, free_i = -1;
+	rf_2a4m1_mac_addr self_m, peer_m;
+
+	for (i = 0; i < RF_2A4M1_MESH_MAX_PEERS; i++) {
+		if (dev->mesh_peer_used[i]) {
+			if (ether_addr_equal(dev->mesh_peers[i].peer.a, peer_mac))
+				return i;
+		} else if (free_i < 0) {
+			free_i = i;
+		}
+	}
+	if (!create || free_i < 0)
+		return -1;
+	memcpy(self_m.a, dev->ndev ? dev->ndev->dev_addr : dev->macaddr.a, ETH_ALEN);
+	memcpy(peer_m.a, peer_mac, ETH_ALEN);
+	if (++dev->mesh_link_id_next == 0)
+		dev->mesh_link_id_next = 1;
+	rf_2a4m1_mesh_peer_init(&dev->mesh_peers[free_i], &self_m, &peer_m,
+				&dev->mesh_id, &dev->mesh_cfg,
+				dev->mesh_link_id_next);
+	dev->mesh_peer_used[free_i] = true;
+	return free_i;
+}
+
+static void rf_2a4m1_mesh_rx_beacon(struct rf_2a4m1_dev *dev, const u8 *frame,
+				    size_t len)
+{
+	const u8 *sa = frame + 10;
+	const u8 *self = dev->ndev ? dev->ndev->dev_addr : dev->macaddr.a;
+	struct rf_2a4m1_mesh_id mid;
+	bool found_id = false;
+	size_t pos = 36;
+	u8 open_body[128];
+	size_t open_len = 0;
+
+	if (ether_addr_equal(sa, self))
+		return;
+	while (pos + 2 <= len) {
+		u8 eid = frame[pos], elen = frame[pos + 1];
+
+		if (pos + 2 + elen > len)
+			break;
+		if (eid == RF_2A4M1_MESH_EID_ID &&
+		    rf_2a4m1_mesh_id_parse(frame + pos, 2 + elen, &mid)) {
+			found_id = true;
+			break;
+		}
+		pos += 2 + elen;
+	}
+	if (!found_id)
+		return;
+
+	mutex_lock(&dev->mesh_lock);
+	if (dev->mesh_joined && mid.len == dev->mesh_id.len &&
+	    memcmp(mid.id, dev->mesh_id.id, mid.len) == 0) {
+		int idx = rf_2a4m1_mesh_peer_slot_locked(dev, sa, true);
+
+		if (idx >= 0 && dev->mesh_peers[idx].state == RF_2A4M1_MESH_MPM_IDLE)
+			open_len = rf_2a4m1_mesh_mpm_open(&dev->mesh_peers[idx],
+							  open_body,
+							  sizeof(open_body));
+	}
+	mutex_unlock(&dev->mesh_lock);
+
+	if (open_len > 0)
+		rf_2a4m1_mesh_tx_action_body(dev, sa, open_body, open_len);
+}
+
+static void rf_2a4m1_mesh_rx_hwmp(struct rf_2a4m1_dev *dev, const u8 *sa,
+				  const u8 *ies, size_t ies_len)
+{
+	rf_2a4m1_mac_addr tx_mac;
+	size_t pos = 0;
+	u8 prep_ie[64];
+	size_t prep_len = 0;
+	bool send_prep = false;
+
+	memcpy(tx_mac.a, sa, ETH_ALEN);
+	spin_lock_bh(&dev->mesh_path_lock);
+	while (pos + 2 <= ies_len) {
+		u8 eid = ies[pos], elen = ies[pos + 1];
+
+		if (pos + 2 + elen > ies_len)
+			break;
+		if (eid == 130u /* MESH_EID_PREQ */) {
+			size_t out_len = 0;
+
+			if (rf_2a4m1_mesh_hwmp_rx_preq(&dev->mesh_hwmp,
+						       ies + pos, 2 + elen,
+						       &tx_mac, 100u,
+						       prep_ie, sizeof(prep_ie),
+						       &out_len) == 0) {
+				dev->mesh_path_gen++;
+				if (out_len > 0 && !send_prep) {
+					prep_len = out_len;
+					send_prep = true;
+				}
+			}
+		} else if (eid == 131u /* MESH_EID_PREP */) {
+			if (rf_2a4m1_mesh_hwmp_rx_prep(&dev->mesh_hwmp,
+						       ies + pos, 2 + elen,
+						       &tx_mac, 100u) == 0)
+				dev->mesh_path_gen++;
+		} else if (eid == 132u /* MESH_EID_PERR */) {
+			if (rf_2a4m1_mesh_hwmp_rx_perr(&dev->mesh_hwmp,
+						       ies + pos, 2 + elen,
+						       &tx_mac) > 0)
+				dev->mesh_path_gen++;
+		}
+		pos += 2 + elen;
+	}
+	spin_unlock_bh(&dev->mesh_path_lock);
+
+	if (send_prep && prep_len > 0 && 2 + prep_len <= 128) {
+		u8 body[128];
+
+		body[0] = 13u; /* IEEE 802.11s Mesh Action */
+		body[1] = 1u;  /* HWMP Mesh Path Selection */
+		memcpy(body + 2, prep_ie, prep_len);
+		rf_2a4m1_mesh_tx_action_body(dev, sa, body, 2 + prep_len);
+	}
+}
+
+void rf_2a4m1_mesh_preq_work(struct work_struct *work)
+{
+	struct rf_2a4m1_dev *dev = container_of(work, struct rf_2a4m1_dev,
+						mesh_preq_work);
+	static const u8 bcast[ETH_ALEN] = {
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff
+	};
+	rf_2a4m1_mac_addr target;
+	u8 preq_ie[64], body[80];
+	size_t preq_len = 0;
+	bool pending;
+
+	spin_lock_bh(&dev->mesh_path_lock);
+	pending = dev->mesh_preq_pending;
+	if (pending) {
+		memcpy(target.a, dev->mesh_preq_dst, ETH_ALEN);
+		dev->mesh_preq_pending = false;
+		if (READ_ONCE(dev->mesh_joined))
+			preq_len = rf_2a4m1_mesh_hwmp_start_preq(
+				&dev->mesh_hwmp, &target, ++dev->mesh_disc_id,
+				31u, 5000u, preq_ie, sizeof(preq_ie));
+	}
+	spin_unlock_bh(&dev->mesh_path_lock);
+
+	if (pending && preq_len > 0 && 2 + preq_len <= sizeof(body)) {
+		body[0] = 13u; /* IEEE 802.11s Mesh Action */
+		body[1] = 1u;  /* HWMP Mesh Path Selection */
+		memcpy(body + 2, preq_ie, preq_len);
+		rf_2a4m1_mesh_tx_action_body(dev, bcast, body, 2 + preq_len);
+	}
+}
+
+void rf_2a4m1_mesh_rx_action(struct rf_2a4m1_dev *dev, const u8 *frame,
+			     size_t len)
+{
+	const u8 *da, *sa, *self;
+	rf_2a4m1_mac_addr src;
+	u8 reply[128];
+	size_t reply_len = 0;
+	bool became_estab = false, left_estab = false;
+
+	if (!dev || !frame || len < 26)
+		return;
+	da = frame + 4;
+	sa = frame + 10;
+	self = dev->ndev ? dev->ndev->dev_addr : dev->macaddr.a;
+	if (ether_addr_equal(sa, self))
+		return;
+
+	/* Category 13: IEEE 802.11s Mesh Action (action 1 = HWMP Path Selection). */
+	if (frame[24] == 13u && frame[25] == 1u) {
+		if (!ether_addr_equal(da, self) && !is_multicast_ether_addr(da))
+			return;
+		if (READ_ONCE(dev->mesh_joined) && len > 26)
+			rf_2a4m1_mesh_rx_hwmp(dev, sa, frame + 26, len - 26);
+		return;
+	}
+
+	if (frame[24] != RF_2A4M1_MESH_CAT_SELF_PROTECTED)
+		return;
+	if (!ether_addr_equal(da, self))
+		return;
+	memcpy(src.a, sa, ETH_ALEN);
+
+	mutex_lock(&dev->mesh_lock);
+	if (dev->mesh_joined) {
+		int idx = rf_2a4m1_mesh_peer_slot_locked(dev, sa, true);
+
+		if (idx >= 0) {
+			u8 prev = dev->mesh_peers[idx].state;
+
+			(void)rf_2a4m1_mesh_mpm_rx(&dev->mesh_peers[idx], &src,
+						   frame + 24, len - 24,
+						   reply, sizeof(reply),
+						   &reply_len);
+			if (prev != RF_2A4M1_MESH_MPM_ESTAB &&
+			    dev->mesh_peers[idx].state == RF_2A4M1_MESH_MPM_ESTAB)
+				became_estab = true;
+			else if (prev == RF_2A4M1_MESH_MPM_ESTAB &&
+				 dev->mesh_peers[idx].state != RF_2A4M1_MESH_MPM_ESTAB)
+				left_estab = true;
+		}
+	}
+	mutex_unlock(&dev->mesh_lock);
+
+	if (became_estab) {
+		spin_lock_bh(&dev->mesh_path_lock);
+		if (rf_2a4m1_mesh_path_update(&dev->mesh_hwmp.table, &src, &src,
+					      1u, 100u, 1u, 5000u))
+			dev->mesh_path_gen++;
+		spin_unlock_bh(&dev->mesh_path_lock);
+	} else if (left_estab) {
+		int pi;
+
+		spin_lock_bh(&dev->mesh_path_lock);
+		for (pi = 0; pi < RF_2A4M1_MESH_MAX_PATHS; pi++) {
+			struct rf_2a4m1_mesh_path *mp = &dev->mesh_hwmp.table.paths[pi];
+
+			if (mp->valid &&
+			    (ether_addr_equal(mp->dest.a, sa) ||
+			     ether_addr_equal(mp->next_hop.a, sa))) {
+				if (rf_2a4m1_mesh_path_invalidate(
+					    &dev->mesh_hwmp.table, &mp->dest))
+					dev->mesh_path_gen++;
+			}
+		}
+		spin_unlock_bh(&dev->mesh_path_lock);
+	}
+
+	if (reply_len > 0)
+		rf_2a4m1_mesh_tx_action_body(dev, sa, reply, reply_len);
+}
+
+static int rf_2a4m1_cfg_add_mpath(struct wiphy *wiphy, struct net_device *ndev,
+				  const u8 *dst, const u8 *next_hop)
+{
+	struct rf_2a4m1_dev *dev = rf_2a4m1_from_wiphy(wiphy);
+	rf_2a4m1_mac_addr d, nh;
+	bool ok;
+
+	(void)ndev;
+	if (!dev || !dst || !next_hop || !READ_ONCE(dev->mesh_joined))
+		return -EINVAL;
+	memcpy(d.a, dst, ETH_ALEN);
+	memcpy(nh.a, next_hop, ETH_ALEN);
+	spin_lock_bh(&dev->mesh_path_lock);
+	ok = rf_2a4m1_mesh_path_update(&dev->mesh_hwmp.table, &d, &nh,
+				       1u, 100u, 1u, 5000u);
+	if (ok)
+		dev->mesh_path_gen++;
+	spin_unlock_bh(&dev->mesh_path_lock);
+	return 0;
+}
+
+static int rf_2a4m1_cfg_del_mpath(struct wiphy *wiphy, struct net_device *ndev,
+				  const u8 *dst)
+{
+	struct rf_2a4m1_dev *dev = rf_2a4m1_from_wiphy(wiphy);
+	int i;
+
+	(void)ndev;
+	if (!dev || !READ_ONCE(dev->mesh_joined))
+		return -ENOENT;
+	spin_lock_bh(&dev->mesh_path_lock);
+	if (!dst) {
+		rf_2a4m1_mesh_path_table_init(&dev->mesh_hwmp.table);
+		dev->mesh_path_gen++;
+		spin_unlock_bh(&dev->mesh_path_lock);
+		return 0;
+	}
+	for (i = 0; i < RF_2A4M1_MESH_MAX_PATHS; i++) {
+		if (dev->mesh_hwmp.table.paths[i].valid &&
+		    ether_addr_equal(dev->mesh_hwmp.table.paths[i].dest.a, dst)) {
+			rf_2a4m1_mesh_path_invalidate(
+				&dev->mesh_hwmp.table,
+				&dev->mesh_hwmp.table.paths[i].dest);
+			dev->mesh_path_gen++;
+			spin_unlock_bh(&dev->mesh_path_lock);
+			return 0;
+		}
+	}
+	spin_unlock_bh(&dev->mesh_path_lock);
+	return -ENOENT;
+}
+
+static int rf_2a4m1_cfg_change_mpath(struct wiphy *wiphy,
+				     struct net_device *ndev,
+				     const u8 *dst, const u8 *next_hop)
+{
+	struct rf_2a4m1_dev *dev = rf_2a4m1_from_wiphy(wiphy);
+	rf_2a4m1_mac_addr d, nh;
+	struct rf_2a4m1_mesh_path *mp;
+
+	(void)ndev;
+	if (!dev || !dst || !next_hop || !READ_ONCE(dev->mesh_joined))
+		return -ENOENT;
+	memcpy(d.a, dst, ETH_ALEN);
+	memcpy(nh.a, next_hop, ETH_ALEN);
+	spin_lock_bh(&dev->mesh_path_lock);
+	mp = rf_2a4m1_mesh_path_lookup(&dev->mesh_hwmp.table, &d);
+	if (!mp) {
+		spin_unlock_bh(&dev->mesh_path_lock);
+		return -ENOENT;
+	}
+	mp->next_hop = nh;
+	dev->mesh_path_gen++;
+	spin_unlock_bh(&dev->mesh_path_lock);
+	return 0;
+}
+
+static int rf_2a4m1_cfg_update_ft_ies(struct wiphy *wiphy,
+				      struct net_device *ndev,
+				      struct cfg80211_update_ft_ies_params *ftie)
+{
+	struct rf_2a4m1_dev *dev = rf_2a4m1_from_wiphy(wiphy);
+
+	(void)ndev;
+	if (!dev || !ftie)
+		return -EINVAL;
+	if (ftie->ie_len > sizeof(dev->ft_ies) || (ftie->ie_len > 0 && !ftie->ie))
+		return -EINVAL;
+	mutex_lock(&dev->sme_lock);
+	dev->ft_mdid = ftie->md;
+	dev->ft_ies_len = ftie->ie_len;
+	if (ftie->ie_len > 0)
+		memcpy(dev->ft_ies, ftie->ie, ftie->ie_len);
+	else
+		memzero_explicit(dev->ft_ies, sizeof(dev->ft_ies));
+	dev->ft_ies_valid = ftie->ie_len > 0;
+	if (!dev->sme.ft)
+		rf_2a4m1_sme_ft_attach(&dev->sme, &dev->sme_ft);
+	rf_2a4m1_sme_set_ft(&dev->sme, ftie->md,
+			    dev->connect_ssid, dev->connect_ssid_len,
+			    dev->connect_bssid, ETH_ALEN);
+	if (ftie->ie_len > 0)
+		rf_2a4m1_sme_set_assoc_ies(&dev->sme, dev->ft_ies,
+					   min_t(size_t, dev->ft_ies_len,
+						 sizeof(dev->sme.assoc_ies)));
+	mutex_unlock(&dev->sme_lock);
+	return 0;
+}
+
+static void rf_2a4m1_mesh_fill_mpath(const struct rf_2a4m1_mesh_path *mp,
+				     int gen, u8 *next_hop,
+				     struct mpath_info *pinfo)
+{
+	ether_addr_copy(next_hop, mp->next_hop.a);
+	memset(pinfo, 0, sizeof(*pinfo));
+	pinfo->filled = MPATH_INFO_SN | MPATH_INFO_METRIC |
+			MPATH_INFO_EXPTIME | MPATH_INFO_FLAGS |
+			MPATH_INFO_HOP_COUNT;
+	pinfo->sn = mp->sn;
+	pinfo->metric = mp->metric;
+	pinfo->exptime = mp->lifetime;
+	pinfo->flags = 0x01u | 0x04u; /* MESH_PATH_ACTIVE | MESH_PATH_RESOLVED */
+	pinfo->hop_count = mp->hop_count;
+	pinfo->generation = gen;
+}
+
+static int rf_2a4m1_cfg_get_mpath(struct wiphy *wiphy, struct net_device *ndev,
+				  u8 *dst, u8 *next_hop,
+				  struct mpath_info *pinfo)
+{
+	struct rf_2a4m1_dev *dev = rf_2a4m1_from_wiphy(wiphy);
+	rf_2a4m1_mac_addr key;
+	struct rf_2a4m1_mesh_path *mp;
+	int ret = -ENOENT;
+
+	(void)ndev;
+	if (!dev || !dst || !next_hop || !pinfo || !READ_ONCE(dev->mesh_joined))
+		return -ENOENT;
+	memcpy(key.a, dst, ETH_ALEN);
+	spin_lock_bh(&dev->mesh_path_lock);
+	mp = rf_2a4m1_mesh_path_lookup(&dev->mesh_hwmp.table, &key);
+	if (mp) {
+		rf_2a4m1_mesh_fill_mpath(mp, dev->mesh_path_gen, next_hop, pinfo);
+		ret = 0;
+	}
+	spin_unlock_bh(&dev->mesh_path_lock);
+	return ret;
+}
+
+static int rf_2a4m1_cfg_dump_mpath(struct wiphy *wiphy, struct net_device *ndev,
+				   int idx, u8 *dst, u8 *next_hop,
+				   struct mpath_info *pinfo)
+{
+	struct rf_2a4m1_dev *dev = rf_2a4m1_from_wiphy(wiphy);
+	int i, n = 0, ret = -ENOENT;
+
+	(void)ndev;
+	if (!dev || !dst || !next_hop || !pinfo || !READ_ONCE(dev->mesh_joined))
+		return -ENOENT;
+	spin_lock_bh(&dev->mesh_path_lock);
+	for (i = 0; i < RF_2A4M1_MESH_MAX_PATHS; i++) {
+		const struct rf_2a4m1_mesh_path *mp = &dev->mesh_hwmp.table.paths[i];
+
+		if (!mp->valid)
+			continue;
+		if (n == idx) {
+			ether_addr_copy(dst, mp->dest.a);
+			rf_2a4m1_mesh_fill_mpath(mp, dev->mesh_path_gen,
+						 next_hop, pinfo);
+			ret = 0;
+			break;
+		}
+		n++;
+	}
+	spin_unlock_bh(&dev->mesh_path_lock);
+	return ret;
+}
+
+static int rf_2a4m1_cfg_tdls_oper(struct wiphy *wiphy, struct net_device *ndev,
+				  const u8 *peer,
+				  enum nl80211_tdls_operation oper)
+{
+	struct rf_2a4m1_dev *dev = rf_2a4m1_from_wiphy(wiphy);
+	int ti, slot = -1;
+
+	if (!dev || !ndev || !peer || !is_valid_ether_addr(peer))
+		return -EINVAL;
+	if (!rf_2a4m1_link_up(dev))
+		return -ENOLINK;
+
+	switch (oper) {
+	case NL80211_TDLS_ENABLE_LINK:
+		spin_lock_bh(&dev->tdls_lock);
+		for (ti = 0; ti < RF_2A4M1_TDLS_MAX_PEERS; ti++) {
+			if (dev->tdls_peers[ti].used &&
+			    ether_addr_equal(dev->tdls_peers[ti].mac, peer)) {
+				slot = ti;
+				break;
+			}
+			if (!dev->tdls_peers[ti].used && slot < 0)
+				slot = ti;
+		}
+		if (slot >= 0) {
+			dev->tdls_peers[slot].used = true;
+			ether_addr_copy(dev->tdls_peers[slot].mac, peer);
+			dev->tdls_peers[slot].enabled = true;
+		}
+		spin_unlock_bh(&dev->tdls_lock);
+		return slot >= 0 ? 0 : -ENOSPC;
+	case NL80211_TDLS_DISABLE_LINK:
+	case NL80211_TDLS_TEARDOWN:
+		spin_lock_bh(&dev->tdls_lock);
+		for (ti = 0; ti < RF_2A4M1_TDLS_MAX_PEERS; ti++) {
+			if (dev->tdls_peers[ti].used &&
+			    ether_addr_equal(dev->tdls_peers[ti].mac, peer)) {
+				memzero_explicit(&dev->tdls_peers[ti],
+						 sizeof(dev->tdls_peers[ti]));
+				break;
+			}
+		}
+		spin_unlock_bh(&dev->tdls_lock);
+		return 0;
+	case NL80211_TDLS_SETUP:
+	case NL80211_TDLS_DISCOVERY_REQ:
+		return 0;
+	default:
+		return -EOPNOTSUPP;
+	}
+}
+
+static int rf_2a4m1_cfg_get_mesh_config(struct wiphy *wiphy,
+					struct net_device *ndev,
+					struct mesh_config *conf)
+{
+	struct rf_2a4m1_dev *dev = rf_2a4m1_from_wiphy(wiphy);
+
+	(void)ndev;
+	if (!dev || !conf)
+		return -EINVAL;
+	mutex_lock(&dev->mesh_lock);
+	*conf = dev->mesh_kcfg;
+	mutex_unlock(&dev->mesh_lock);
+	return 0;
+}
+
+static int rf_2a4m1_cfg_update_mesh_config(struct wiphy *wiphy,
+					   struct net_device *ndev, u32 mask,
+					   const struct mesh_config *nconf)
+{
+	struct rf_2a4m1_dev *dev = rf_2a4m1_from_wiphy(wiphy);
+
+	(void)ndev;
+	if (!dev || !nconf)
+		return -EINVAL;
+	mutex_lock(&dev->mesh_lock);
+	if (mask & BIT(NL80211_MESHCONF_TTL - 1))
+		dev->mesh_kcfg.dot11MeshTTL = nconf->dot11MeshTTL ? nconf->dot11MeshTTL : 31u;
+	if (mask & BIT(NL80211_MESHCONF_ELEMENT_TTL - 1))
+		dev->mesh_kcfg.element_ttl = nconf->element_ttl ? nconf->element_ttl : 31u;
+	if (mask & BIT(NL80211_MESHCONF_AUTO_OPEN_PLINKS - 1))
+		dev->mesh_kcfg.auto_open_plinks = nconf->auto_open_plinks;
+	if (mask & BIT(NL80211_MESHCONF_MAX_PEER_LINKS - 1))
+		dev->mesh_kcfg.dot11MeshMaxPeerLinks =
+			min_t(u16, nconf->dot11MeshMaxPeerLinks, RF_2A4M1_MESH_MAX_PEERS);
+	if (mask & BIT(NL80211_MESHCONF_FORWARDING - 1)) {
+		dev->mesh_kcfg.dot11MeshForwarding = nconf->dot11MeshForwarding;
+		if (nconf->dot11MeshForwarding)
+			dev->mesh_cfg.capability |= 0x08u;
+		else
+			dev->mesh_cfg.capability &= (u8)~0x08u;
+	}
+	if (mask & BIT(NL80211_MESHCONF_HWMP_ACTIVE_PATH_TIMEOUT - 1))
+		dev->mesh_kcfg.dot11MeshHWMPactivePathTimeout =
+			nconf->dot11MeshHWMPactivePathTimeout;
+	mutex_unlock(&dev->mesh_lock);
+	return 0;
+}
+
+static int rf_2a4m1_cfg_join_mesh(struct wiphy *wiphy, struct net_device *ndev,
+				  const struct mesh_config *conf,
+				  const struct mesh_setup *setup)
+{
+	struct rf_2a4m1_dev *dev = rf_2a4m1_from_wiphy(wiphy);
+	struct ieee80211_channel *chan;
+	int ch, ret;
+
+	(void)conf;
+	if (!dev || !ndev || !setup || !setup->mesh_id || !setup->mesh_id_len ||
+	    setup->mesh_id_len > RF_2A4M1_MESH_MAX_ID_LEN)
+		return -EINVAL;
+	if (!ndev->ieee80211_ptr ||
+	    ndev->ieee80211_ptr->iftype != NL80211_IFTYPE_MESH_POINT)
+		return -EOPNOTSUPP;
+	chan = setup->chandef.chan;
+	if (!chan || chan->band != NL80211_BAND_2GHZ)
+		return -EINVAL;
+	ch = ieee80211_frequency_to_channel(chan->center_freq);
+	if (ch < 1 || ch > 14)
+		return -EINVAL;
+
+	rf_2a4m1_scan_stop(dev);
+	rf_2a4m1_roc_cancel_all(dev);
+	rf_2a4m1_mesh_stop(dev);
+
+	ret = rf_2a4m1_usb_rx_ensure(dev);
+	if (ret)
+		return ret;
+	ret = rf_2a4m1_do_set_channel_bw(dev, ch,
+					 setup->chandef.width == NL80211_CHAN_WIDTH_40 ? 40 : 20,
+					 setup->chandef.center_freq1 < setup->chandef.chan->center_freq);
+	if (ret)
+		return ret;
+
+	mutex_lock(&dev->mesh_lock);
+	memset(&dev->mesh_id, 0, sizeof(dev->mesh_id));
+	dev->mesh_id.len = setup->mesh_id_len;
+	memcpy(dev->mesh_id.id, setup->mesh_id, setup->mesh_id_len);
+	memset(&dev->mesh_cfg, 0, sizeof(dev->mesh_cfg));
+	dev->mesh_cfg.path_sel_proto = 1u;  /* IEEE 802.11s HWMP */
+	dev->mesh_cfg.path_sel_metric = 1u; /* Airtime Link Metric */
+	dev->mesh_cfg.sync_method = 1u;     /* Neighbor Offset */
+	dev->mesh_cfg.capability = 0x01u | 0x08u; /* Accept Peerings | Forwarding */
+	memset(&dev->mesh_kcfg, 0, sizeof(dev->mesh_kcfg));
+	if (conf)
+		dev->mesh_kcfg = *conf;
+	if (!dev->mesh_kcfg.dot11MeshTTL)
+		dev->mesh_kcfg.dot11MeshTTL = 31u;
+	if (!dev->mesh_kcfg.element_ttl)
+		dev->mesh_kcfg.element_ttl = 31u;
+	if (!dev->mesh_kcfg.dot11MeshMaxPeerLinks ||
+	    dev->mesh_kcfg.dot11MeshMaxPeerLinks > RF_2A4M1_MESH_MAX_PEERS)
+		dev->mesh_kcfg.dot11MeshMaxPeerLinks = RF_2A4M1_MESH_MAX_PEERS;
+	if (!dev->mesh_kcfg.dot11MeshHWMPactivePathTimeout)
+		dev->mesh_kcfg.dot11MeshHWMPactivePathTimeout = 5000u;
+	if (!conf) {
+		dev->mesh_kcfg.dot11MeshForwarding = true;
+		dev->mesh_kcfg.auto_open_plinks = true;
+	}
+	if (!dev->mesh_kcfg.dot11MeshForwarding)
+		dev->mesh_cfg.capability &= (u8)~0x08u;
+	dev->mesh_channel = (u8)ch;
+	dev->mesh_beacon_int = setup->beacon_interval ? setup->beacon_interval : 100u;
+	dev->mesh_tsf_us = 0;
+	memset(dev->mesh_peer_used, 0, sizeof(dev->mesh_peer_used));
+	{
+		rf_2a4m1_mac_addr self_mac;
+
+		memcpy(self_mac.a, ndev->dev_addr, ETH_ALEN);
+		spin_lock_bh(&dev->mesh_path_lock);
+		rf_2a4m1_mesh_hwmp_init(&dev->mesh_hwmp, &self_mac);
+		dev->mesh_path_gen++;
+		spin_unlock_bh(&dev->mesh_path_lock);
+	}
+	rf_2a4m1_usb_set_bssid(dev, ndev->dev_addr);
+	WRITE_ONCE(dev->mesh_joined, true);
+	mutex_unlock(&dev->mesh_lock);
+
+	netif_carrier_on(ndev);
+	netif_wake_queue(ndev);
+	schedule_delayed_work(&dev->mesh_bcn_work, msecs_to_jiffies(20));
+	return 0;
+}
+
+static int rf_2a4m1_cfg_leave_mesh(struct wiphy *wiphy, struct net_device *ndev)
+{
+	struct rf_2a4m1_dev *dev = rf_2a4m1_from_wiphy(wiphy);
+
+	(void)ndev;
+	if (!dev)
+		return -EINVAL;
+	rf_2a4m1_mesh_stop(dev);
+	return 0;
+}
+
+static void rf_2a4m1_cfg_abort_scan(struct wiphy *wiphy,
+				    struct wireless_dev *wdev)
+{
+	struct rf_2a4m1_dev *dev = rf_2a4m1_from_wiphy(wiphy);
+
+	(void)wdev;
+	if (dev)
+		rf_2a4m1_scan_stop(dev);
+}
+
+static int rf_2a4m1_cfg_set_txq_params(struct wiphy *wiphy,
+				       struct net_device *ndev,
+				       struct ieee80211_txq_params *params)
+{
+	struct rf_2a4m1_dev *dev = rf_2a4m1_from_wiphy(wiphy);
+	u8 core_ac;
+
+	(void)ndev;
+	if (!dev || !params)
+		return -EINVAL;
+	if (params->aifs < 1 || params->aifs > 15 ||
+	    params->cwmin > params->cwmax)
+		return -EINVAL;
+	switch (params->ac) {
+	case NL80211_AC_VO: core_ac = 3; break;
+	case NL80211_AC_VI: core_ac = 2; break;
+	case NL80211_AC_BE: core_ac = 1; break;
+	case NL80211_AC_BK: core_ac = 0; break;
+	default: return -EINVAL;
+	}
+	dev->ap_lmac.ac[core_ac].aifsn  = params->aifs;
+	dev->ap_lmac.ac[core_ac].cw_min = params->cwmin;
+	dev->ap_lmac.ac[core_ac].cw_max = params->cwmax;
+	dev->ap_lmac.ac[core_ac].txop   = params->txop;
+	if (dev->hw_inited && dev->hal.ops && dev->hal.ops->set_lower_mac)
+		return dev->hal.ops->set_lower_mac(&dev->hal, &dev->ap_lmac);
+	return 0;
+}
+
+static int rf_2a4m1_cfg_set_qos_map(struct wiphy *wiphy,
+				    struct net_device *ndev,
+				    struct cfg80211_qos_map *qos_map)
+{
+	struct rf_2a4m1_dev *dev = rf_2a4m1_from_wiphy(wiphy);
+	u8 lut[64];
+	int i, d;
+
+	(void)ndev;
+	if (!dev)
+		return -EINVAL;
+	if (qos_map) {
+		/* Unmapped DSCPs default to UP 0 per IEEE 802.11-2020 / cfg80211_classify8021d. */
+		memset(lut, 0, sizeof(lut));
+		for (i = 7; i >= 0; i--) {
+			u8 lo = qos_map->up[i].low;
+			u8 hi = qos_map->up[i].high;
+
+			if (lo == 255 || lo > hi)
+				continue;
+			for (d = lo; d <= hi && d < 64; d++)
+				lut[d] = (u8)i;
+		}
+		for (i = min_t(int, qos_map->num_des, 21) - 1; i >= 0; i--) {
+			u8 dscp = qos_map->dscp_exception[i].dscp;
+
+			if (dscp < 64)
+				lut[dscp] = qos_map->dscp_exception[i].up & 7u;
+		}
+	}
+	spin_lock_bh(&dev->qos_map_lock);
+	if (qos_map) {
+		for (d = 0; d < 64; d++)
+			WRITE_ONCE(dev->qos_map_lut[d], lut[d]);
+		smp_wmb();
+		WRITE_ONCE(dev->qos_map_valid, true);
+	} else {
+		WRITE_ONCE(dev->qos_map_valid, false);
+	}
+	spin_unlock_bh(&dev->qos_map_lock);
+	return 0;
+}
+
 static const struct cfg80211_ops rf_2a4m1_cfg80211_ops = {
 #ifdef CONFIG_PM
 	.suspend		= rf_2a4m1_cfg_suspend,
 	.resume			= rf_2a4m1_cfg_resume,
 	.set_wakeup		= rf_2a4m1_cfg_set_wakeup,
+	.set_rekey_data		= rf_2a4m1_cfg_set_rekey_data,
 #endif
 	.scan			= rf_2a4m1_cfg_scan,
+	.abort_scan		= rf_2a4m1_cfg_abort_scan,
+	.set_txq_params		= rf_2a4m1_cfg_set_txq_params,
+	.set_qos_map		= rf_2a4m1_cfg_set_qos_map,
 	.connect		= rf_2a4m1_cfg_connect,
 	.disconnect		= rf_2a4m1_cfg_disconnect,
 	.add_key		= rf_2a4m1_cfg_add_key,
@@ -4543,8 +5798,19 @@ static const struct cfg80211_ops rf_2a4m1_cfg80211_ops = {
 	.sched_scan_start	= rf_2a4m1_cfg_sched_scan_start,
 	.sched_scan_stop	= rf_2a4m1_cfg_sched_scan_stop,
 	.tdls_mgmt		= rf_2a4m1_cfg_tdls_mgmt,
+	.tdls_oper		= rf_2a4m1_cfg_tdls_oper,
 	.join_ibss		= rf_2a4m1_cfg_join_ibss,
 	.leave_ibss		= rf_2a4m1_cfg_leave_ibss,
+	.get_mesh_config	= rf_2a4m1_cfg_get_mesh_config,
+	.update_mesh_config	= rf_2a4m1_cfg_update_mesh_config,
+	.join_mesh		= rf_2a4m1_cfg_join_mesh,
+	.leave_mesh		= rf_2a4m1_cfg_leave_mesh,
+	.add_mpath		= rf_2a4m1_cfg_add_mpath,
+	.del_mpath		= rf_2a4m1_cfg_del_mpath,
+	.change_mpath		= rf_2a4m1_cfg_change_mpath,
+	.get_mpath		= rf_2a4m1_cfg_get_mpath,
+	.dump_mpath		= rf_2a4m1_cfg_dump_mpath,
+	.update_ft_ies		= rf_2a4m1_cfg_update_ft_ies,
 };
 
 /* ================================================================== */
@@ -4629,7 +5895,10 @@ struct wiphy *rf_2a4m1_wiphy_alloc(struct device *parent)
 	wiphy->interface_modes = BIT(NL80211_IFTYPE_STATION) |
 				 BIT(NL80211_IFTYPE_AP) |
 				 BIT(NL80211_IFTYPE_MONITOR) |
-				 BIT(NL80211_IFTYPE_ADHOC);
+				 BIT(NL80211_IFTYPE_ADHOC) |
+				 BIT(NL80211_IFTYPE_MESH_POINT) |
+				 BIT(NL80211_IFTYPE_P2P_CLIENT) |
+				 BIT(NL80211_IFTYPE_P2P_GO);
 	wiphy->bands[NL80211_BAND_2GHZ] = &rf_2a4m1_band_2ghz;
 	wiphy->cipher_suites = rf_2a4m1_cipher_suites;
 	wiphy->n_cipher_suites = ARRAY_SIZE(rf_2a4m1_cipher_suites);
@@ -4721,6 +5990,10 @@ struct wiphy *rf_2a4m1_wiphy_alloc(struct device *parent)
 	 * WPA3-derived key, the PMK comes out of the exchange itself.
 	 */
 	wiphy_ext_feature_set(wiphy, NL80211_EXT_FEATURE_SAE_OFFLOAD);
+	wiphy_ext_feature_set(wiphy, NL80211_EXT_FEATURE_AIRTIME_FAIRNESS);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)
+	wiphy_ext_feature_set(wiphy, NL80211_EXT_FEATURE_BEACON_PROTECTION_CLIENT);
+#endif
 	/* PB1: world-safe custom regdomain + reg_notifier before wiphy_register. */
 	wiphy->regulatory_flags = REGULATORY_CUSTOM_REG;
 	wiphy->reg_notifier = rf_2a4m1_reg_notifier;
@@ -4806,8 +6079,29 @@ void rf_2a4m1_cfg80211_unregister(struct rf_2a4m1_dev *dev)
 	rf_2a4m1_roc_cancel_all(dev);
 	rf_2a4m1_pno_cancel_all(dev, false);
 	rf_2a4m1_ibss_stop(dev);
+	rf_2a4m1_mesh_stop(dev);
+	rf_2a4m1_tdls_clear_all(dev);
+	spin_lock_bh(&dev->qos_map_lock);
+	WRITE_ONCE(dev->qos_map_valid, false);
+	spin_unlock_bh(&dev->qos_map_lock);
+	mutex_lock(&dev->sme_lock);
+	dev->hw_key_installed = false;
+	memzero_explicit(dev->hw_tk, sizeof(dev->hw_tk));
+	memzero_explicit(dev->hw_gtk, sizeof(dev->hw_gtk));
+	dev->ft_ies_valid = false;
+	dev->ft_ies_len = 0;
+	dev->ft_mdid = 0;
+	memzero_explicit(dev->ft_ies, sizeof(dev->ft_ies));
+	memzero_explicit(&dev->sme_ft, sizeof(dev->sme_ft));
+	mutex_unlock(&dev->sme_lock);
 	spin_lock_bh(&dev->wow_lock);
 	rf_2a4m1_fw_wow_pat_disarm(&dev->wow);
+	memzero_explicit(dev->wow_kek, sizeof(dev->wow_kek));
+	memzero_explicit(dev->wow_kck, sizeof(dev->wow_kck));
+	memzero_explicit(dev->wow_cfg_buf, sizeof(dev->wow_cfg_buf));
+	dev->wow_replay_ctr = 0;
+	dev->wow_cfg_len = 0;
+	dev->wow_rekey_valid = false;
 	spin_unlock_bh(&dev->wow_lock);
 	rf_2a4m1_usb_stat_stop(dev);
 	if (dev->ndev)

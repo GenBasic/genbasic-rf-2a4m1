@@ -43,6 +43,20 @@ void rf_2a4m1_plat_crit_exit(void);
 #define RF_2A4M1_AES128_KEY_LEN 16
 #define RF_2A4M1_AES256_KEY_LEN 32
 #define RF_2A4M1_AES_BLOCK_LEN  16
+#define RF_2A4M1_AIRTIME_DEFAULT_QUANTUM_US 4000u
+#define RF_2A4M1_AIRTIME_DEFAULT_WEIGHT    256u
+#define RF_2A4M1_AIRTIME_F_2GHZ_SIGEXT     (1u << 4)
+#define RF_2A4M1_AIRTIME_F_HE_GI_16        (1u << 2)
+#define RF_2A4M1_AIRTIME_F_HE_GI_32        (1u << 3)
+#define RF_2A4M1_AIRTIME_F_SHORT_GI        (1u << 1)
+#define RF_2A4M1_AIRTIME_F_SHORT_PREAMBLE  (1u << 0)
+#define RF_2A4M1_AIRTIME_MAX_DEFICIT_US    16000
+#define RF_2A4M1_AIRTIME_MAX_STAS          32u
+#define RF_2A4M1_AIRTIME_MAX_WEIGHT        4096u
+#define RF_2A4M1_AIRTIME_MIN_DEFICIT_US    (-32000)
+#define RF_2A4M1_AIRTIME_MIN_WEIGHT        1u
+#define RF_2A4M1_AIRTIME_NUM_AC            4u
+#define RF_2A4M1_AMSDU_SUBFRAME_HDR_LEN 14
 #define RF_2A4M1_AP_GRP_Q_MAX 64
 #define RF_2A4M1_AP_M2U_ADDR_LEN 6
 #define RF_2A4M1_AP_PS_FRAME_MAX   1536
@@ -184,6 +198,34 @@ void rf_2a4m1_plat_crit_exit(void);
 #define RF_2A4M1_IBSS_MAX_SSID_LEN      32u
 #define RF_2A4M1_IBSS_PARAMS_EID        6u
 #define RF_2A4M1_IBSS_PARAMS_IE_LEN     2u
+#define RF_2A4M1_MESH_CAT_SELF_PROTECTED  15
+#define MESH_CLOSE_RCVD_TIMEOUT       52
+#define RF_2A4M1_MESH_CONFIG_BODY 7
+#define RF_2A4M1_MESH_EID_CONFIG          113
+#define RF_2A4M1_MESH_EID_ID              114
+#define RF_2A4M1_MESH_EID_PEERING_MGMT    117
+#define RF_2A4M1_MESH_EID_PERR            132
+#define RF_2A4M1_MESH_EID_PREP            131
+#define RF_2A4M1_MESH_EID_PREQ            130
+#define MESH_EID_RANN            126
+#define MESH_HWMP_ARITH_SHIFT     8
+#define RF_2A4M1_MESH_HWMP_DISC_CACHE 16
+#define RF_2A4M1_MESH_HWMP_MAX_DESTS       4
+#define RF_2A4M1_MESH_HWMP_MAX_METRIC      0xffffffffu
+#define RF_2A4M1_MESH_HWMP_MAX_SN_DELTA 32
+#define RF_2A4M1_MESH_HWMP_MAX_TARGETS     4
+#define MESH_HWMP_TEST_FRAME_LEN  8192
+#define RF_2A4M1_MESH_MAX_ID_LEN 32
+#define RF_2A4M1_MESH_MAX_PATHS 16
+#define RF_2A4M1_MESH_MPM_DEFAULT_MAX_RETRIES  3
+#define RF_2A4M1_MESH_MPM_PROTO_MPM   0
+#define RF_2A4M1_MESH_PMK_LEN 16
+#define RF_2A4M1_MESH_PREQ_FLAG_ADDR_EXT   0x40
+#define RF_2A4M1_MESH_PREQ_TARGET_TO       0x01
+#define RF_2A4M1_MESH_PREQ_TARGET_USN      0x04
+#define RF_2A4M1_MESH_SP_ACT_CLOSE        3
+#define RF_2A4M1_MESH_SP_ACT_CONFIRM      2
+#define RF_2A4M1_MESH_SP_ACT_OPEN         1
 #define RF_2A4M1_MGMT_HDR_LEN 24
 #define RF_2A4M1_MGMT_HTC_LEN  4
 #define RF_2A4M1_MGMT_SSID_MAX 32
@@ -414,6 +456,7 @@ void rf_2a4m1_plat_crit_exit(void);
 #define RF_2A4M1_SME_TK256_LEN  32
 #define RF_2A4M1_SME_TK_LEN     16
 #define RF_2A4M1_SME_TK_OFF     32
+#define RF_2A4M1_SURVEY_MAX_CHANNELS 40u
 #define TDLS_ACT_DISCOVERY_REQ   10
 #define RF_2A4M1_TDLS_ACT_SETUP_CONFIRM   2
 #define RF_2A4M1_TDLS_ACT_SETUP_REQ       0
@@ -519,6 +562,11 @@ struct mt7601u_cal_backend;
 struct mt7601u_hal;
 struct rf_2a4m1_aes128_ctx;
 struct rf_2a4m1_aes256_ctx;
+struct rf_2a4m1_airtime_sched;
+struct rf_2a4m1_airtime_sta;
+struct rf_2a4m1_airtime_tx_spec;
+struct rf_2a4m1_amsdu_builder;
+struct rf_2a4m1_amsdu_reader;
 struct rf_2a4m1_ap_m2u_sta;
 struct rf_2a4m1_ap_ps_frame;
 struct rf_2a4m1_ap_ps_group;
@@ -528,6 +576,8 @@ struct rf_2a4m1_ba_agreement;
 struct rf_2a4m1_ba_rx_session;
 struct rf_2a4m1_beacon_info;
 struct rf_2a4m1_chan_def;
+struct rf_2a4m1_channel_survey;
+struct rf_2a4m1_channel_survey_table;
 struct rf_2a4m1_core_timer_slot;
 struct rf_2a4m1_core_timer_table;
 struct rf_2a4m1_cqm_ctx;
@@ -570,6 +620,23 @@ struct rf_2a4m1_ie_reader;
 struct rf_2a4m1_ie_writer;
 struct rf_2a4m1_key;
 struct rf_2a4m1_lmac_cfg;
+struct rf_2a4m1_mesh_close_frame;
+struct rf_2a4m1_mesh_config;
+struct rf_2a4m1_mesh_confirm_frame;
+struct rf_2a4m1_mesh_hwmp;
+struct rf_2a4m1_mesh_hwmp_disc;
+struct rf_2a4m1_mesh_id;
+struct rf_2a4m1_mesh_open_frame;
+struct rf_2a4m1_mesh_path;
+struct rf_2a4m1_mesh_path_table;
+struct rf_2a4m1_mesh_peer;
+struct rf_2a4m1_mesh_peering_ie;
+struct rf_2a4m1_mesh_perr;
+struct rf_2a4m1_mesh_perr_dest;
+struct rf_2a4m1_mesh_prep;
+struct rf_2a4m1_mesh_preq;
+struct rf_2a4m1_mesh_preq_target;
+struct rf_2a4m1_mesh_rann;
 struct rf_2a4m1_mgmt_hdr;
 struct rf_2a4m1_mpdu;
 struct rf_2a4m1_pmf_igtk;
@@ -1053,6 +1120,37 @@ struct rf_2a4m1_ap_txstat {
 	uint32_t n_ext_read;
 	uint8_t max_ext_retry;
 };
+enum rf_2a4m1_airtime_phy {
+	RF_2A4M1_AIRTIME_PHY_CCK  = 0,
+	RF_2A4M1_AIRTIME_PHY_OFDM = 1,
+	RF_2A4M1_AIRTIME_PHY_HT   = 2,
+	RF_2A4M1_AIRTIME_PHY_VHT  = 3,
+	RF_2A4M1_AIRTIME_PHY_HE   = 4,
+};
+struct rf_2a4m1_airtime_tx_spec {
+	uint8_t  phy;           
+	uint8_t  mcs_or_rate;   
+	uint8_t  bw_mhz;        
+	uint8_t  nss;           
+	uint8_t  flags;         
+	uint16_t bytes;         
+};
+struct rf_2a4m1_airtime_sta {
+	uint8_t  in_use;
+	uint8_t  queued_ac_mask;                   
+	uint16_t weight;                           
+	int32_t  deficit_us[RF_2A4M1_AIRTIME_NUM_AC];       
+	uint32_t tx_airtime_us[RF_2A4M1_AIRTIME_NUM_AC];    
+	uint32_t rx_airtime_us[RF_2A4M1_AIRTIME_NUM_AC];    
+	uint32_t last_active_ms;                   
+};
+struct rf_2a4m1_airtime_sched {
+	struct rf_2a4m1_airtime_sta stas[RF_2A4M1_AIRTIME_MAX_STAS];
+	uint8_t  rr_cursor[RF_2A4M1_AIRTIME_NUM_AC];
+	uint32_t quantum_us;
+	uint32_t total_tx_us;
+	uint32_t total_rx_us;
+};
 enum rf_2a4m1_pmf_mode {
 	RF_2A4M1_PMF_MODE_DISABLED = 0,    
 	RF_2A4M1_PMF_MODE_OPTIONAL = 1,    
@@ -1364,6 +1462,24 @@ struct rf_2a4m1_rf_tssi_loop {
 	int32_t  temp_last;        
 	uint32_t ticks;
 };
+struct rf_2a4m1_channel_survey {
+	uint16_t freq_mhz;        
+	bool     have_noise;
+	int8_t   noise_dbm;       
+	int8_t   rssi_ewma;       
+	int8_t   rssi_min;
+	int8_t   rssi_max;
+	uint32_t rx_frames;
+	uint32_t rx_beacons;
+	uint64_t time_active_ms;  
+	uint64_t time_busy_ms;    
+	uint64_t time_rx_ms;      
+	uint64_t time_tx_ms;      
+};
+struct rf_2a4m1_channel_survey_table {
+	uint32_t count;
+	struct rf_2a4m1_channel_survey ch[RF_2A4M1_SURVEY_MAX_CHANNELS];
+};
 struct rf_2a4m1_wds_hdr {
 	uint16_t fc;
 	uint16_t duration;
@@ -1535,6 +1651,145 @@ struct rf_2a4m1_wnm_sleep_ap {
 	uint64_t bigtk_ipn;                  
 	bool     sta_sleeping;               
 };
+struct rf_2a4m1_mesh_id {
+	uint8_t len;                      
+	uint8_t id[RF_2A4M1_MESH_MAX_ID_LEN];
+};
+struct rf_2a4m1_mesh_config {
+	uint8_t path_sel_proto;     
+	uint8_t path_sel_metric;    
+	uint8_t congestion_ctrl;    
+	uint8_t sync_method;        
+	uint8_t auth_proto;         
+	uint8_t formation_info;     
+	uint8_t capability;         
+};
+enum rf_2a4m1_mesh_mpm_kind { RF_2A4M1_MESH_MPM_OPEN = 0, RF_2A4M1_MESH_MPM_CONFIRM = 1, RF_2A4M1_MESH_MPM_CLOSE = 2 };
+struct rf_2a4m1_mesh_peering_ie {
+	uint16_t protocol_id;       
+	uint16_t local_link_id;     
+	bool     has_peer_link_id;
+	uint16_t peer_link_id;      
+	bool     has_reason;
+	uint16_t reason;            
+	bool     has_pmk;
+	uint8_t  pmk[RF_2A4M1_MESH_PMK_LEN];
+};
+struct rf_2a4m1_mesh_open_frame {
+	uint16_t capability;               
+	struct rf_2a4m1_mesh_id     mid;
+	struct rf_2a4m1_mesh_config cfg;
+	struct rf_2a4m1_mesh_peering_ie mpm;        
+};
+struct rf_2a4m1_mesh_confirm_frame {
+	uint16_t capability;
+	uint16_t aid;                      
+	struct rf_2a4m1_mesh_id     mid;
+	struct rf_2a4m1_mesh_config cfg;
+	struct rf_2a4m1_mesh_peering_ie mpm;        
+};
+struct rf_2a4m1_mesh_close_frame {
+	struct rf_2a4m1_mesh_id     mid;
+	struct rf_2a4m1_mesh_peering_ie mpm;        
+};
+enum rf_2a4m1_mesh_mpm_state {
+	RF_2A4M1_MESH_MPM_IDLE = 0,      
+	RF_2A4M1_MESH_MPM_OPN_SNT,       
+	RF_2A4M1_MESH_MPM_CNF_RCVD,      
+	RF_2A4M1_MESH_MPM_OPN_RCVD,      
+	RF_2A4M1_MESH_MPM_ESTAB,         
+	RF_2A4M1_MESH_MPM_HOLDING,       
+};
+struct rf_2a4m1_mesh_peer {
+	uint8_t  state;                    
+	rf_2a4m1_mac_addr self;
+	rf_2a4m1_mac_addr peer;
+	struct rf_2a4m1_mesh_id     mid;            
+	struct rf_2a4m1_mesh_config cfg;
+	uint16_t local_link_id;            
+	uint16_t peer_link_id;             
+	bool     have_peer_link_id;
+	uint16_t capability;
+	uint16_t aid;
+	uint8_t  retries;
+	uint8_t  max_retries;
+	uint16_t close_reason;
+};
+struct rf_2a4m1_mesh_preq_target {
+	uint8_t  flags;                    
+	rf_2a4m1_mac_addr addr;                     
+	uint32_t hwmp_sn;                  
+};
+struct rf_2a4m1_mesh_preq {
+	uint8_t  flags;
+	uint8_t  hop_count;
+	uint8_t  ttl;
+	uint32_t path_disc_id;             
+	rf_2a4m1_mac_addr originator;               
+	uint32_t originator_sn;            
+	uint32_t lifetime;
+	uint32_t metric;
+	uint8_t  target_count;             
+	struct rf_2a4m1_mesh_preq_target targets[RF_2A4M1_MESH_HWMP_MAX_TARGETS];
+};
+struct rf_2a4m1_mesh_prep {
+	uint8_t  flags;
+	uint8_t  hop_count;
+	uint8_t  ttl;
+	rf_2a4m1_mac_addr target;                   
+	uint32_t target_sn;                
+	uint32_t lifetime;
+	uint32_t metric;
+	rf_2a4m1_mac_addr originator;               
+	uint32_t originator_sn;            
+};
+struct rf_2a4m1_mesh_perr_dest {
+	uint8_t  flags;
+	rf_2a4m1_mac_addr addr;                     
+	uint32_t hwmp_sn;                  
+	uint16_t reason;                   
+};
+struct rf_2a4m1_mesh_perr {
+	uint8_t  ttl;
+	uint8_t  dest_count;               
+	struct rf_2a4m1_mesh_perr_dest dests[RF_2A4M1_MESH_HWMP_MAX_DESTS];
+};
+struct rf_2a4m1_mesh_rann {
+	uint8_t  flags;
+	uint8_t  hop_count;
+	uint8_t  ttl;
+	rf_2a4m1_mac_addr root;                     
+	uint32_t hwmp_sn;                  
+	uint32_t interval;                
+	uint32_t metric;
+};
+struct rf_2a4m1_mesh_path {
+	bool     valid;
+	rf_2a4m1_mac_addr dest;
+	rf_2a4m1_mac_addr next_hop;
+	uint32_t metric;
+	uint32_t sn;                       
+	uint32_t lifetime;                 
+	uint32_t used_seq;                 
+	uint8_t  hop_count;
+};
+struct rf_2a4m1_mesh_path_table {
+	uint32_t clock;                    
+	struct rf_2a4m1_mesh_path paths[RF_2A4M1_MESH_MAX_PATHS];
+};
+struct rf_2a4m1_mesh_hwmp_disc {
+	bool     valid;
+	rf_2a4m1_mac_addr originator;
+	uint32_t path_disc_id;
+	uint32_t used_seq;                 
+};
+struct rf_2a4m1_mesh_hwmp {
+	rf_2a4m1_mac_addr self;
+	uint32_t hwmp_sn;                  
+	struct rf_2a4m1_mesh_path_table table;
+	uint32_t disc_clock;               
+	struct rf_2a4m1_mesh_hwmp_disc disc[RF_2A4M1_MESH_HWMP_DISC_CACHE];
+};
 struct rf_2a4m1_ht_cap {
 	uint16_t cap_info;                  
 	uint8_t  ampdu_params;              
@@ -1574,6 +1829,14 @@ struct rf_2a4m1_reorder_buf {
 	void   (*deliver)(void *ctx, uint16_t sn);
 	void    *ctx;
 };
+struct rf_2a4m1_amsdu_builder {
+	uint8_t *buf;
+	size_t   cap;       
+	size_t   pos;       
+	size_t   max_len;   
+	size_t   count;     
+};
+struct rf_2a4m1_amsdu_reader { const uint8_t *buf; size_t len; size_t pos; };
 enum rf_2a4m1_ht_prot_mode {
 	RF_2A4M1_HT_PROT_MODE_NONE        = 0,   
 	RF_2A4M1_HT_PROT_MODE_NONMEMBER   = 1,   
@@ -2304,6 +2567,19 @@ size_t rf_2a4m1_aes_key_unwrap(const uint8_t kek[RF_2A4M1_AES128_KEY_LEN],
                       const uint8_t *in, size_t in_len, uint8_t *out, size_t out_cap);
 size_t rf_2a4m1_aes_key_wrap(const uint8_t kek[RF_2A4M1_AES128_KEY_LEN],
                     const uint8_t *in, size_t in_len, uint8_t *out, size_t out_cap);
+uint32_t rf_2a4m1_airtime_calc_tx_us(const struct rf_2a4m1_airtime_tx_spec *spec);
+rf_2a4m1_s8021x_status rf_2a4m1_airtime_charge_rx(struct rf_2a4m1_airtime_sched *sched, uint8_t sta_id,
+				uint8_t ac, uint32_t duration_us, uint32_t now_ms);
+rf_2a4m1_s8021x_status rf_2a4m1_airtime_charge_tx(struct rf_2a4m1_airtime_sched *sched, uint8_t sta_id,
+				uint8_t ac, uint32_t duration_us, uint32_t now_ms);
+void rf_2a4m1_airtime_decay_idle(struct rf_2a4m1_airtime_sched *sched, uint32_t now_ms, uint32_t idle_timeout_ms);
+uint32_t rf_2a4m1_airtime_overhead_us(uint8_t phy, uint8_t is_2ghz, uint8_t is_block_ack);
+void rf_2a4m1_airtime_sched_init(struct rf_2a4m1_airtime_sched *sched, uint32_t quantum_us);
+rf_2a4m1_s8021x_status rf_2a4m1_airtime_sta_add(struct rf_2a4m1_airtime_sched *sched, uint8_t sta_id, uint16_t weight);
+rf_2a4m1_s8021x_status rf_2a4m1_airtime_sta_del(struct rf_2a4m1_airtime_sched *sched, uint8_t sta_id);
+rf_2a4m1_s8021x_status rf_2a4m1_airtime_sta_set_weight(struct rf_2a4m1_airtime_sched *sched, uint8_t sta_id, uint16_t weight);
+bool rf_2a4m1_amsdu_read_next(struct rf_2a4m1_amsdu_reader *r, rf_2a4m1_mac_addr *da, rf_2a4m1_mac_addr *sa,
+                     const uint8_t **msdu, uint16_t *msdu_len);
 bool rf_2a4m1_ap_arp_m2u_needed(uint16_t ethertype, const uint8_t *da);
 int rf_2a4m1_ap_arp_m2u_plan(const struct rf_2a4m1_ap_m2u_sta *stas, int n,
                     unsigned int *out, int out_max);
@@ -2612,6 +2888,47 @@ void rf_2a4m1_ieee80211_prf(const uint8_t *rf_2a4m1_key, size_t key_len,
                    const char *label, size_t label_len,
                    const uint8_t *data, size_t data_len,
                    uint8_t *out, size_t out_len);
+size_t rf_2a4m1_mesh_close_build(uint8_t *out, size_t cap, const struct rf_2a4m1_mesh_close_frame *f);
+bool rf_2a4m1_mesh_close_parse(const uint8_t *in, size_t len, struct rf_2a4m1_mesh_close_frame *f);
+size_t rf_2a4m1_mesh_config_build(uint8_t *out, size_t cap, const struct rf_2a4m1_mesh_config *c);
+bool rf_2a4m1_mesh_config_parse(const uint8_t *ie, size_t len, struct rf_2a4m1_mesh_config *c);
+size_t rf_2a4m1_mesh_confirm_build(uint8_t *out, size_t cap, const struct rf_2a4m1_mesh_confirm_frame *f);
+bool rf_2a4m1_mesh_confirm_parse(const uint8_t *in, size_t len, struct rf_2a4m1_mesh_confirm_frame *f);
+void rf_2a4m1_mesh_hwmp_init(struct rf_2a4m1_mesh_hwmp *h, const rf_2a4m1_mac_addr *self);
+int rf_2a4m1_mesh_hwmp_rx_perr(struct rf_2a4m1_mesh_hwmp *h, const uint8_t *ie, size_t len,
+                      const rf_2a4m1_mac_addr *transmitter);
+rf_2a4m1_s8021x_status rf_2a4m1_mesh_hwmp_rx_prep(struct rf_2a4m1_mesh_hwmp *h, const uint8_t *ie, size_t len,
+                                const rf_2a4m1_mac_addr *transmitter, uint32_t link_metric);
+rf_2a4m1_s8021x_status rf_2a4m1_mesh_hwmp_rx_preq(struct rf_2a4m1_mesh_hwmp *h, const uint8_t *ie, size_t len,
+                                const rf_2a4m1_mac_addr *transmitter, uint32_t link_metric,
+                                uint8_t *out, size_t cap, size_t *out_len);
+size_t rf_2a4m1_mesh_hwmp_start_preq(struct rf_2a4m1_mesh_hwmp *h, const rf_2a4m1_mac_addr *target, uint32_t path_disc_id,
+                            uint8_t ttl, uint32_t lifetime, uint8_t *out, size_t cap);
+size_t rf_2a4m1_mesh_id_build(uint8_t *out, size_t cap, const struct rf_2a4m1_mesh_id *m);
+bool rf_2a4m1_mesh_id_parse(const uint8_t *ie, size_t len, struct rf_2a4m1_mesh_id *m);
+size_t rf_2a4m1_mesh_mpm_close(struct rf_2a4m1_mesh_peer *p, uint16_t reason, uint8_t *out, size_t cap);
+size_t rf_2a4m1_mesh_mpm_open(struct rf_2a4m1_mesh_peer *p, uint8_t *out, size_t cap);
+rf_2a4m1_s8021x_status rf_2a4m1_mesh_mpm_rx(struct rf_2a4m1_mesh_peer *p, const rf_2a4m1_mac_addr *src,
+                          const uint8_t *in, size_t len,
+                          uint8_t *out, size_t cap, size_t *out_len);
+size_t rf_2a4m1_mesh_open_build(uint8_t *out, size_t cap, const struct rf_2a4m1_mesh_open_frame *f);
+bool rf_2a4m1_mesh_open_parse(const uint8_t *in, size_t len, struct rf_2a4m1_mesh_open_frame *f);
+bool rf_2a4m1_mesh_path_invalidate(struct rf_2a4m1_mesh_path_table *t, const rf_2a4m1_mac_addr *dest);
+struct rf_2a4m1_mesh_path *rf_2a4m1_mesh_path_lookup(struct rf_2a4m1_mesh_path_table *t, const rf_2a4m1_mac_addr *dest);
+void rf_2a4m1_mesh_path_table_init(struct rf_2a4m1_mesh_path_table *t);
+bool rf_2a4m1_mesh_path_update(struct rf_2a4m1_mesh_path_table *t, const rf_2a4m1_mac_addr *dest, const rf_2a4m1_mac_addr *next_hop,
+                      uint32_t sn, uint32_t metric, uint8_t hop_count, uint32_t lifetime);
+void rf_2a4m1_mesh_peer_init(struct rf_2a4m1_mesh_peer *p, const rf_2a4m1_mac_addr *self, const rf_2a4m1_mac_addr *peer,
+                    const struct rf_2a4m1_mesh_id *mid, const struct rf_2a4m1_mesh_config *cfg,
+                    uint16_t local_link_id);
+size_t rf_2a4m1_mesh_peering_ie_build(uint8_t *out, size_t cap, const struct rf_2a4m1_mesh_peering_ie *p);
+bool rf_2a4m1_mesh_peering_ie_parse(const uint8_t *ie, size_t len, enum rf_2a4m1_mesh_mpm_kind kind,
+                           struct rf_2a4m1_mesh_peering_ie *p);
+bool rf_2a4m1_mesh_perr_parse(const uint8_t *ie, size_t len, struct rf_2a4m1_mesh_perr *e);
+size_t rf_2a4m1_mesh_prep_build(uint8_t *out, size_t cap, const struct rf_2a4m1_mesh_prep *r);
+bool rf_2a4m1_mesh_prep_parse(const uint8_t *ie, size_t len, struct rf_2a4m1_mesh_prep *r);
+size_t rf_2a4m1_mesh_preq_build(uint8_t *out, size_t cap, const struct rf_2a4m1_mesh_preq *q);
+bool rf_2a4m1_mesh_preq_parse(const uint8_t *ie, size_t len, struct rf_2a4m1_mesh_preq *q);
 size_t rf_2a4m1_mgmt_build_assoc_req(uint8_t *out, size_t cap, const rf_2a4m1_mac_addr *bssid,
                             const rf_2a4m1_mac_addr *sa, uint16_t seq_ctrl,
                             uint16_t cap_info, uint16_t listen_interval,
@@ -2898,6 +3215,7 @@ size_t rf_2a4m1_sme_eapol_key_encode(uint8_t *out, size_t cap, uint16_t key_info
                             const uint8_t *key_data, uint16_t key_data_len);
 void rf_2a4m1_sme_eapol_restart(struct rf_2a4m1_sme *s);
 bool rf_2a4m1_sme_entropy_gate(struct rf_2a4m1_sme *s);
+void rf_2a4m1_sme_ft_attach(struct rf_2a4m1_sme *s, struct rf_2a4m1_sme_ft *ft);
 void rf_2a4m1_sme_ft_drop_roam(struct rf_2a4m1_sme *s);
 void rf_2a4m1_sme_ft_establish(struct rf_2a4m1_sme *s);
 bool rf_2a4m1_sme_ft_is_enabled(const struct rf_2a4m1_sme *s);
@@ -2982,6 +3300,17 @@ void rf_2a4m1_sme_tx_reassoc_comeback(struct rf_2a4m1_sme *s, const uint8_t *res
 void rf_2a4m1_sme_wnm_sta_wipe(struct rf_2a4m1_sme *s);
 void rf_2a4m1_sme_wnm_wipe_all(struct rf_2a4m1_sme *s);
 void rf_2a4m1_sta_on_m1(struct rf_2a4m1_sme *s, const uint8_t *pdu, size_t pdu_len);
+const struct rf_2a4m1_channel_survey *rf_2a4m1_survey_at(const struct rf_2a4m1_channel_survey_table *t,
+                                       uint32_t idx);
+uint32_t rf_2a4m1_survey_busy_pct(const struct rf_2a4m1_channel_survey *s);
+const struct rf_2a4m1_channel_survey *rf_2a4m1_survey_get(const struct rf_2a4m1_channel_survey_table *t,
+                                        uint16_t freq_mhz);
+void rf_2a4m1_survey_init(struct rf_2a4m1_channel_survey_table *t);
+int rf_2a4m1_survey_record_cca(struct rf_2a4m1_channel_survey_table *t, uint16_t freq_mhz,
+                      uint32_t active_ms, uint32_t busy_ms, uint32_t tx_ms,
+                      bool noise_valid, int8_t noise_dbm);
+int rf_2a4m1_survey_record_rx(struct rf_2a4m1_channel_survey_table *t, uint16_t freq_mhz,
+                     int8_t rssi_dbm, uint32_t air_us, bool is_beacon);
 bool rf_2a4m1_tdls_derive_tpk_len(const uint8_t snonce[RF_2A4M1_TDLS_NONCE_LEN], const uint8_t anonce[RF_2A4M1_TDLS_NONCE_LEN],
                          const rf_2a4m1_mac_addr *mac_i, const rf_2a4m1_mac_addr *mac_r, const rf_2a4m1_mac_addr *bssid,
                          uint8_t *tpk, size_t tpk_len);
@@ -3104,6 +3433,8 @@ static inline int rf_2a4m1_hal_tx(struct rf_2a4m1_hal *h, struct rf_2a4m1_mpdu *
 static inline int rf_2a4m1_hal_set_lower_mac(struct rf_2a4m1_hal *h, const struct rf_2a4m1_lmac_cfg *cfg);
 static inline void rf_2a4m1_hal_deliver_rx(struct rf_2a4m1_hal *h, const struct rf_2a4m1_rxinfo *rx);
 static inline void rf_2a4m1_hal_deliver_tx_status(struct rf_2a4m1_hal *h, const struct rf_2a4m1_hal_tx_status *ts);
+static inline bool rf_2a4m1_mesh_id_eq(const struct rf_2a4m1_mesh_id *a, const struct rf_2a4m1_mesh_id *b);
+static inline bool rf_2a4m1_mesh_hwmp_sn_gt(uint32_t a, uint32_t b);
 static inline bool rf_2a4m1_pmf_caps_mfpc(uint16_t caps);
 static inline bool rf_2a4m1_pmf_caps_mfpr(uint16_t caps);
 static inline bool rf_2a4m1_pmf_caps_ocvc(uint16_t caps);
@@ -3429,6 +3760,18 @@ static inline void rf_2a4m1_hal_deliver_rx(struct rf_2a4m1_hal *h, const struct 
 
 static inline void rf_2a4m1_hal_deliver_tx_status(struct rf_2a4m1_hal *h, const struct rf_2a4m1_hal_tx_status *ts)
 { if (h && h->tx_status_cb && ts) h->tx_status_cb(h, ts, h->tx_status_ctx); }
+
+static inline bool rf_2a4m1_mesh_id_eq(const struct rf_2a4m1_mesh_id *a, const struct rf_2a4m1_mesh_id *b)
+{
+	if (a->len != b->len)
+		return false;
+	for (uint8_t i = 0; i < a->len; i++)
+		if (a->id[i] != b->id[i])
+			return false;
+	return true;
+}
+
+static inline bool rf_2a4m1_mesh_hwmp_sn_gt(uint32_t a, uint32_t b) { return (int32_t)(a - b) > 0; }
 
 static inline bool rf_2a4m1_pmf_caps_mfpc(uint16_t caps) { return (caps & RF_2A4M1_PMF_RSN_CAP_MFPC) != 0; }
 

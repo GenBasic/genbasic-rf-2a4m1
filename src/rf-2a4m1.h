@@ -396,6 +396,28 @@ struct rf_2a4m1_dev {
 	u8			ap_sta_addr[RF_2A4M1_AP_STA_MAX][RF_2A4M1_ETH_ALEN];
 	bool			ap_sta_used[RF_2A4M1_AP_STA_MAX];
 	bool			ap_sta_key[RF_2A4M1_AP_STA_MAX];
+	bool			ap_sta_wme[RF_2A4M1_AP_STA_MAX];
+	bool			ap_sta_ht[RF_2A4M1_AP_STA_MAX];
+	u8			ap_sta_ht_mcs[RF_2A4M1_AP_STA_MAX];
+	bool			ap_sta_ht40[RF_2A4M1_AP_STA_MAX];
+	bool			ap_sta_sgi[RF_2A4M1_AP_STA_MAX];
+	s8			ap_sta_rssi[RF_2A4M1_AP_STA_MAX];
+	bool			ap_sta_rssi_valid[RF_2A4M1_AP_STA_MAX];
+	u64			ap_sta_rx_packets[RF_2A4M1_AP_STA_MAX];
+	u64			ap_sta_rx_bytes[RF_2A4M1_AP_STA_MAX];
+	u64			ap_sta_tx_packets[RF_2A4M1_AP_STA_MAX];
+	u64			ap_sta_tx_bytes[RF_2A4M1_AP_STA_MAX];
+	u8			ap_sta_rx_phy[RF_2A4M1_AP_STA_MAX];
+	u8			ap_sta_rx_mcs[RF_2A4M1_AP_STA_MAX];
+	u8			ap_sta_rx_bw[RF_2A4M1_AP_STA_MAX];
+	bool			ap_sta_rx_sgi[RF_2A4M1_AP_STA_MAX];
+	bool			ap_sta_rxrate_valid[RF_2A4M1_AP_STA_MAX];
+	u8			ap_sta_tx_phy[RF_2A4M1_AP_STA_MAX];
+	u8			ap_sta_tx_mcs[RF_2A4M1_AP_STA_MAX];
+	u8			ap_sta_tx_bw[RF_2A4M1_AP_STA_MAX];
+	bool			ap_sta_tx_sgi[RF_2A4M1_AP_STA_MAX];
+	bool			ap_sta_txrate_valid[RF_2A4M1_AP_STA_MAX];
+	struct rf_2a4m1_ht_rc	ap_sta_rc[RF_2A4M1_AP_STA_MAX];
 	/* Last frame from this STA. hostapd's inactivity check reads it. */
 	unsigned long		ap_sta_last_rx[RF_2A4M1_AP_STA_MAX];
 	/* When this station associated, so the PS log can say HOW LONG after the
@@ -529,6 +551,9 @@ struct rf_2a4m1_dev {
 	unsigned long			ap_t_tim_write;	/* last TIM rewrite into beacon RAM */
 	bool			ap_gtk_valid;
 	u8			ap_gtk_id;
+	u8			ap_gtk_cipher;
+	u8			ap_gtk[32];
+	u64			ap_gtk_tx_pn;
 	/* Last key op. slot < 0 and reg 0 means that op wrote no hw key.
 	 * ap_group_iv_key is the group WCID IV key id read back after the op
 	 * (0xff if the read failed). ap_bcast_logged gates one TX line. */
@@ -585,12 +610,16 @@ struct rf_2a4m1_dev {
 	spinlock_t		ap_rxact_lock;
 	/* Pairwise TK copied for software CCMP of unicast robust management.
 	 * The MAC cipher engine covers data, not these frames. */
-	u8			ap_ptk[RF_2A4M1_AP_STA_MAX][16];
+	u8			ap_ptk[RF_2A4M1_AP_STA_MAX][32];
+	u8			ap_ptk_cipher[RF_2A4M1_AP_STA_MAX];
 	u8			ap_ptk_id[RF_2A4M1_AP_STA_MAX];
 	u64			ap_ptk_tx_pn[RF_2A4M1_AP_STA_MAX];
 	u64			ap_ptk_rx_pn[RF_2A4M1_AP_STA_MAX];
-	/* IGTK slots 4 and 5. BIP-CMAC-128 is software: the MAC has no CMAC. */
-	u8			ap_igtk[2][16];
+	u64			ap_ptk_data_tx_pn[RF_2A4M1_AP_STA_MAX];
+	u64			ap_ptk_data_rx_pn[RF_2A4M1_AP_STA_MAX];
+	/* IGTK slots 4 and 5 (BIP-CMAC-128/256, BIP-GMAC-128/256; software offload). */
+	u8			ap_igtk[2][32];
+	u8			ap_igtk_cipher[2];
 	bool			ap_igtk_valid[2];
 	u8			ap_igtk_tx;	/* 4 or 5 when a default mgmt key is set */
 	u64			ap_igtk_ipn;
@@ -623,12 +652,67 @@ struct rf_2a4m1_dev {
 	spinlock_t		pno_lock;
 	struct delayed_work	pno_work;
 	struct rf_2a4m1_fw_wow_pat_ctx wow;
+	u8			wow_kek[16];
+	u8			wow_kck[16];
+	u64			wow_replay_ctr;
+	bool			wow_rekey_valid;
+	u8			wow_cfg_buf[96];
+	u32			wow_cfg_len;
 	spinlock_t		wow_lock;
 	struct rf_2a4m1_ibss_state ibss;
 	struct mutex		ibss_lock;
 	struct delayed_work	ibss_bcn_work;
+#define RF_2A4M1_MESH_MAX_PEERS	8
+	bool			mesh_joined;
+	struct rf_2a4m1_mesh_id	mesh_id;
+	struct rf_2a4m1_mesh_config mesh_cfg;
+	struct mesh_config	mesh_kcfg;
+	u8			mesh_channel;
+	u16			mesh_beacon_int;
+	u64			mesh_tsf_us;
+	u32			mesh_seq;
+	u16			mesh_link_id_next;
+	struct rf_2a4m1_mesh_peer mesh_peers[RF_2A4M1_MESH_MAX_PEERS];
+	bool			mesh_peer_used[RF_2A4M1_MESH_MAX_PEERS];
+	struct rf_2a4m1_mesh_hwmp mesh_hwmp;
+	u32			mesh_disc_id;
+	int			mesh_path_gen;
+	u8			mesh_preq_dst[RF_2A4M1_ETH_ALEN];
+	unsigned long		mesh_preq_jiffies;
+	bool			mesh_preq_pending;
+	spinlock_t		mesh_path_lock;
+	struct mutex		mesh_lock;
+	struct delayed_work	mesh_bcn_work;
+	struct work_struct	mesh_preq_work;
+	/* Core-backed 802.11r Fast Transition (FT) plane */
+	struct rf_2a4m1_sme_ft	sme_ft;
+	u16			ft_mdid;
+	u8			ft_ies[256];
+	size_t			ft_ies_len;
+	bool			ft_ies_valid;
+	/* 802.11z TDLS direct-link peer table (per-peer CCMP-128 TPK) */
+#define RF_2A4M1_TDLS_MAX_PEERS	4
+	struct {
+		bool			used;
+		bool			enabled;
+		bool			tpk_valid;
+		u8			mac[RF_2A4M1_ETH_ALEN];
+		u8			tpk[16];
+		u64			tx_pn;
+		struct rf_2a4m1_pn_replay rx_replay;
+	} tdls_peers[RF_2A4M1_TDLS_MAX_PEERS];
+	spinlock_t		tdls_lock;
 	struct rf_2a4m1_rf_freq_cal freq_cal;
 	struct rf_2a4m1_rf_tssi_loop tssi_loop;
+	struct rf_2a4m1_airtime_sched ap_airtime;
+	spinlock_t		ap_airtime_lock;
+	struct rf_2a4m1_lmac_cfg ap_lmac;
+	/* IEEE 802.11u QoS Map Set (RFC 8325 DSCP -> UP precomputed LUT) */
+	u8			qos_map_lut[64];
+	bool			qos_map_valid;
+	spinlock_t		qos_map_lock;
+	struct rf_2a4m1_channel_survey_table survey;
+	spinlock_t		survey_lock;
 	u32			cal_tick_div;
 	u8			tx_mcs_mask;
 	u32			tx_legacy_mask;
@@ -693,6 +777,8 @@ struct rf_2a4m1_dev {
 	struct ieee80211_channel *connect_chan;
 	bool			ps_enabled;
 	int			ps_timeout;
+	bool			sta_in_ps;
+	unsigned long		sta_last_act_jiffies;
 	bool			tx_power_limited;
 	int			tx_power_limit_dbm;
 	u32			rts_threshold;
@@ -1070,6 +1156,18 @@ static inline void rf_2a4m1_set_ndev_dev(struct net_device *ndev,
 	*(struct rf_2a4m1_dev **)netdev_priv(ndev) = dev;
 }
 
+static inline bool rf_2a4m1_iftype_is_sta(enum nl80211_iftype type)
+{
+	return type == NL80211_IFTYPE_STATION ||
+	       type == NL80211_IFTYPE_P2P_CLIENT;
+}
+
+static inline bool rf_2a4m1_iftype_is_ap(enum nl80211_iftype type)
+{
+	return type == NL80211_IFTYPE_AP ||
+	       type == NL80211_IFTYPE_P2P_GO;
+}
+
 /* --- src/usb.c (kernel USB HAL) --- */
 int rf_2a4m1_usb_probe_setup(struct rf_2a4m1_dev *dev);
 int rf_2a4m1_usb_set_hw_mac(struct rf_2a4m1_dev *dev, const u8 *mac);
@@ -1154,6 +1252,13 @@ int rf_2a4m1_ap_add_sta(struct rf_2a4m1_dev *dev, const u8 *mac);
  * It is the ONLY thing that ties our slot to the bit the TIM must set, and it is
  * not derivable from anything the driver already knew. */
 int rf_2a4m1_ap_sta_aid(struct rf_2a4m1_dev *dev, const u8 *mac, u16 aid);
+void rf_2a4m1_ap_sta_airtime_weight(struct rf_2a4m1_dev *dev, const u8 *mac,
+				    u16 weight);
+void rf_2a4m1_ap_sta_caps(struct rf_2a4m1_dev *dev, const u8 *mac,
+			  bool set_wme, bool wme,
+			  const struct ieee80211_ht_cap *ht_capa);
+void rf_2a4m1_usb_apply_rts_threshold(struct rf_2a4m1_dev *dev, u32 rts);
+void rf_2a4m1_sta_tx_null_pm(struct rf_2a4m1_dev *dev, bool ps);
 /* Rewrite the HW beacon slot with today's buffered-traffic bitmap. Cheap and
  * deliberate: called on a hold/release EDGE, not per frame. */
 void rf_2a4m1_ap_beacon_tim_update(struct rf_2a4m1_dev *dev);
@@ -1182,6 +1287,11 @@ void rf_2a4m1_usb_apply_tx_power_locked(struct rf_2a4m1_dev *dev);
 void rf_2a4m1_wow_wakeup_fire(struct rf_2a4m1_dev *dev,
 			      const struct rf_2a4m1_fw_wow_wakeup *wu);
 void rf_2a4m1_ibss_bcn_work(struct work_struct *w);
+void rf_2a4m1_mesh_bcn_work(struct work_struct *w);
+void rf_2a4m1_mesh_rx_action(struct rf_2a4m1_dev *dev, const u8 *frame,
+			     size_t len);
+int rf_2a4m1_usb_mesh_data_tx(struct rf_2a4m1_dev *dev, const u8 *eth,
+			      unsigned int eth_len);
 void rf_2a4m1_usb_set_bssid(struct rf_2a4m1_dev *dev, const u8 *bssid);
 int rf_2a4m1_usb_ibss_data_tx(struct rf_2a4m1_dev *dev, const u8 *eth,
 			      unsigned int eth_len);
@@ -1286,5 +1396,7 @@ struct wiphy *rf_2a4m1_wiphy_alloc(struct device *dev);
  */
 void rf_2a4m1_scan_rx_bss(struct rf_2a4m1_dev *dev, const u8 *frame, u16 len,
 			  s8 rssi);
+void rf_2a4m1_mesh_preq_work(struct work_struct *work);
+void rf_2a4m1_tdls_clear_all(struct rf_2a4m1_dev *dev);
 
 #endif /* RF_2A4M1_H */

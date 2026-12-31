@@ -32,6 +32,8 @@ static bool rf_2a4m1_pno_matches_any(const struct rf_2a4m1_pno_ctx *p,
                             int32_t rssi_dbm);
 static bool rf_2a4m1_ssid_matches(const struct rf_2a4m1_ibss_state *st, const uint8_t *ssid, uint8_t ssid_len);
 static int rf_2a4m1_txpwr_5g_subband(uint8_t ch);
+static struct rf_2a4m1_channel_survey *rf_2a4m1_survey_find_or_alloc(struct rf_2a4m1_channel_survey_table *t,
+                                                   uint16_t freq_mhz);
 static void rf_2a4m1_ft_name_sha256(const uint8_t *msg, size_t len, uint8_t out[RF_2A4M1_FT_KEY_NAME_LEN]);
 static void rf_2a4m1_upsert_peer(struct rf_2a4m1_ibss_state *st, const rf_2a4m1_mac_addr *peer_mac,
 			int8_t rssi_dbm, uint32_t now_ms);
@@ -1145,6 +1147,122 @@ int32_t rf_2a4m1_rf_tssi_update(struct rf_2a4m1_rf_tssi_loop *tl, int32_t raw_ts
 
 	tl->comp_qdbm = next;
 	return next;
+}
+
+void rf_2a4m1_survey_init(struct rf_2a4m1_channel_survey_table *t)
+{
+	if (!t)
+		return;
+	memset(t, 0, sizeof *t);
+}
+
+static struct rf_2a4m1_channel_survey *rf_2a4m1_survey_find_or_alloc(struct rf_2a4m1_channel_survey_table *t,
+                                                   uint16_t freq_mhz)
+{
+	uint32_t i;
+
+	if (!t || freq_mhz == 0u)
+		return NULL;
+	for (i = 0u; i < t->count; i++) {
+		if (t->ch[i].freq_mhz == freq_mhz)
+			return &t->ch[i];
+	}
+	if (t->count >= RF_2A4M1_SURVEY_MAX_CHANNELS)
+		return NULL;
+	i = t->count++;
+	memset(&t->ch[i], 0, sizeof t->ch[i]);
+	t->ch[i].freq_mhz = freq_mhz;
+	return &t->ch[i];
+}
+
+int rf_2a4m1_survey_record_rx(struct rf_2a4m1_channel_survey_table *t, uint16_t freq_mhz,
+                     int8_t rssi_dbm, uint32_t air_us, bool is_beacon)
+{
+	struct rf_2a4m1_channel_survey *s = rf_2a4m1_survey_find_or_alloc(t, freq_mhz);
+
+	if (!s)
+		return -1;
+	if (s->rx_frames == 0u) {
+		s->rssi_ewma = rssi_dbm;
+		s->rssi_min  = rssi_dbm;
+		s->rssi_max  = rssi_dbm;
+	} else {
+		/* 3/4 old + 1/4 new EWMA in signed integer arithmetic. */
+		int32_t e = ((int32_t)s->rssi_ewma * 3 + (int32_t)rssi_dbm) / 4;
+		s->rssi_ewma = (int8_t)e;
+		if (rssi_dbm < s->rssi_min)
+			s->rssi_min = rssi_dbm;
+		if (rssi_dbm > s->rssi_max)
+			s->rssi_max = rssi_dbm;
+	}
+	s->rx_frames++;
+	if (is_beacon)
+		s->rx_beacons++;
+	s->time_rx_ms += (uint64_t)(air_us / 1000u);
+	return 0;
+}
+
+int rf_2a4m1_survey_record_cca(struct rf_2a4m1_channel_survey_table *t, uint16_t freq_mhz,
+                      uint32_t active_ms, uint32_t busy_ms, uint32_t tx_ms,
+                      bool noise_valid, int8_t noise_dbm)
+{
+	struct rf_2a4m1_channel_survey *s = rf_2a4m1_survey_find_or_alloc(t, freq_mhz);
+
+	if (!s)
+		return -1;
+	s->time_active_ms += (uint64_t)active_ms;
+	s->time_busy_ms   += (uint64_t)busy_ms;
+	s->time_tx_ms     += (uint64_t)tx_ms;
+	if (noise_valid) {
+		if (!s->have_noise) {
+			s->noise_dbm  = noise_dbm;
+			s->have_noise = true;
+		} else {
+			int32_t n = ((int32_t)s->noise_dbm * 3 + (int32_t)noise_dbm) / 4;
+			s->noise_dbm = (int8_t)n;
+		}
+	}
+	return 0;
+}
+
+const struct rf_2a4m1_channel_survey *rf_2a4m1_survey_get(const struct rf_2a4m1_channel_survey_table *t,
+                                        uint16_t freq_mhz)
+{
+	uint32_t i;
+
+	if (!t || freq_mhz == 0u)
+		return NULL;
+	for (i = 0u; i < t->count; i++) {
+		if (t->ch[i].freq_mhz == freq_mhz)
+			return &t->ch[i];
+	}
+	return NULL;
+}
+
+const struct rf_2a4m1_channel_survey *rf_2a4m1_survey_at(const struct rf_2a4m1_channel_survey_table *t,
+                                       uint32_t idx)
+{
+	if (!t || idx >= t->count)
+		return NULL;
+	return &t->ch[idx];
+}
+
+uint32_t rf_2a4m1_survey_busy_pct(const struct rf_2a4m1_channel_survey *s)
+{
+	uint64_t a, b;
+
+	if (!s || s->time_active_ms == 0u)
+		return 0u;
+	a = s->time_active_ms;
+	b = (s->time_busy_ms > a) ? a : s->time_busy_ms;
+	/* Avoid 64-bit division on 32-bit targets by scaling down into 32-bit range. */
+	while (a > 0x00ffffffu) {
+		a >>= 8;
+		b >>= 8;
+	}
+	if (a == 0u)
+		return 0u;
+	return (uint32_t)(((uint32_t)b * 100u) / (uint32_t)a);
 }
 
 static int rf_2a4m1_txpwr_5g_subband(uint8_t ch)

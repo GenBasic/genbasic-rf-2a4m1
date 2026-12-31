@@ -22,9 +22,17 @@ static bool rf_2a4m1_ap_ps_put_head(struct rf_2a4m1_ap_ps_sta *s, const uint8_t 
 			   uint32_t first_ms);
 static bool rf_2a4m1_wmm_hdr_ok(const uint8_t *body, uint8_t dlen, uint8_t subtype, uint8_t min_len);
 static int rf_2a4m1_ap_ps_frame_expired(uint32_t first_ms, uint32_t now_ms, uint8_t retries);
+static int32_t rf_2a4m1_clamp_deficit(int32_t v);
+static rf_2a4m1_s8021x_status rf_2a4m1_charge_common(struct rf_2a4m1_airtime_sched *sched, uint8_t sta_id,
+				   uint8_t ac, uint32_t duration_us,
+				   uint32_t now_ms, bool is_tx);
 static struct rf_2a4m1_ts_admission *rf_2a4m1_adm_find(struct rf_2a4m1_qos_admission *a, uint8_t tsid);
+static uint16_t rf_2a4m1_clamp_weight(uint16_t weight);
+static uint32_t rf_2a4m1_div_ceil_u32(uint32_t num, uint32_t den);
+static uint32_t rf_2a4m1_ofdm_ndbps(uint8_t rate_500k);
 static void rf_2a4m1_ac_rec_get(const uint8_t *b, struct rf_2a4m1_edca_ac_rec *r);
 static void rf_2a4m1_ac_rec_put(uint8_t *b, const struct rf_2a4m1_edca_ac_rec *r);
+static void rf_2a4m1_airtime_zero(void *p, size_t n);
 static void rf_2a4m1_ap_ps_note_rx(struct rf_2a4m1_ap_ps_sta *s, uint32_t *cls, bool pm);
 static void rf_2a4m1_ap_ps_ring_abandon(struct rf_2a4m1_ap_ps_sta *s, uint16_t seq11);
 static void rf_2a4m1_tspec_body_get(const uint8_t *b, struct rf_2a4m1_tspec *t);
@@ -303,6 +311,256 @@ bool rf_2a4m1_qos_admission_release_ts(struct rf_2a4m1_qos_admission *a, const s
 	if (!a || !ts)
 		return false;
 	return rf_2a4m1_qos_admission_release(a, ts->tsid);
+}
+
+static void rf_2a4m1_airtime_zero(void *p, size_t n)
+{
+	uint8_t *b = (uint8_t *)p;
+
+	for (size_t i = 0; i < n; i++)
+		b[i] = 0;
+}
+
+static uint32_t rf_2a4m1_div_ceil_u32(uint32_t num, uint32_t den)
+{
+	return (num + den - 1u) / den;
+}
+
+static uint32_t rf_2a4m1_ofdm_ndbps(uint8_t rate_500k)
+{
+	switch (rate_500k) {
+	case 12u:  return 24u;   /* 6 Mbps */
+	case 18u:  return 36u;   /* 9 Mbps */
+	case 24u:  return 48u;   /* 12 Mbps */
+	case 36u:  return 72u;   /* 18 Mbps */
+	case 48u:  return 96u;   /* 24 Mbps */
+	case 72u:  return 144u;  /* 36 Mbps */
+	case 96u:  return 192u;  /* 48 Mbps */
+	case 108u: return 216u;  /* 54 Mbps */
+	default:   return 0u;
+	}
+}
+
+static const uint16_t rf_2a4m1_ht_ndbps_20[8] = { 26, 52, 78, 104, 156, 208, 234, 260 };
+
+static const uint16_t rf_2a4m1_ht_ndbps_40[8] = { 54, 108, 162, 216, 324, 432, 486, 540 };
+
+uint32_t rf_2a4m1_airtime_calc_tx_us(const struct rf_2a4m1_airtime_tx_spec *spec)
+{
+	uint32_t bits;
+	uint32_t ndbps;
+	uint32_t nsym;
+	uint32_t preamble_us;
+	uint32_t data_us;
+	uint32_t sigext_us;
+
+	if (!spec || spec->bytes == 0u)
+		return 0u;
+
+	sigext_us = (spec->flags & RF_2A4M1_AIRTIME_F_2GHZ_SIGEXT) ? 6u : 0u;
+
+	switch (spec->phy) {
+	case RF_2A4M1_AIRTIME_PHY_CCK: {
+		/* IEEE 802.11-2020 §16.3.4: 1/2/5.5/11 Mbps (rate = 2/4/11/22 in 500 kbps). */
+		uint32_t r = spec->mcs_or_rate;
+
+		if (r != 2u && r != 4u && r != 11u && r != 22u)
+			return 0u;
+		/* 1 Mbps always uses long preamble (192 us); 2/5.5/11 may use short (96 us). */
+		if ((spec->flags & RF_2A4M1_AIRTIME_F_SHORT_PREAMBLE) && r != 2u)
+			preamble_us = 96u;
+		else
+			preamble_us = 192u;
+		/* Duration = ceil(bytes * 8 / (r * 0.5)) = ceil(bytes * 16 / r) us. */
+		data_us = rf_2a4m1_div_ceil_u32((uint32_t)spec->bytes * 16u, r);
+		return preamble_us + data_us;
+	}
+
+	case RF_2A4M1_AIRTIME_PHY_OFDM: {
+		/* IEEE 802.11-2020 §17.3.2.4: 20 us preamble + 4 us * ceil((16 + 8*L + 6)/Ndbps). */
+		ndbps = rf_2a4m1_ofdm_ndbps(spec->mcs_or_rate);
+		if (ndbps == 0u)
+			return 0u;
+		bits = 16u + (uint32_t)spec->bytes * 8u + 6u;
+		nsym = rf_2a4m1_div_ceil_u32(bits, ndbps);
+		return 20u + nsym * 4u + sigext_us;
+	}
+
+	case RF_2A4M1_AIRTIME_PHY_HT: {
+		/* IEEE 802.11-2020 §19.3.9 (HT-MF): MCS 0..31 -> nss = 1 + (mcs / 8). */
+		uint8_t mcs = spec->mcs_or_rate;
+		uint32_t nss;
+		uint8_t idx;
+
+		if (mcs > 31u)
+			return 0u;
+		nss = (uint32_t)(mcs / 8u) + 1u;
+		idx = (uint8_t)(mcs % 8u);
+		if (spec->bw_mhz == 20u)
+			ndbps = (uint32_t)rf_2a4m1_ht_ndbps_20[idx] * nss;
+		else if (spec->bw_mhz == 40u)
+			ndbps = (uint32_t)rf_2a4m1_ht_ndbps_40[idx] * nss;
+		else
+			return 0u;
+		/* HT-MF preamble: 32 us + 4 us * nss (HT-LTFs). */
+		preamble_us = 32u + 4u * nss;
+		bits = 16u + (uint32_t)spec->bytes * 8u + 6u;
+		nsym = rf_2a4m1_div_ceil_u32(bits, ndbps);
+		if (spec->flags & RF_2A4M1_AIRTIME_F_SHORT_GI)
+			data_us = rf_2a4m1_div_ceil_u32(nsym * 36u, 10u);
+		else
+			data_us = nsym * 4u;
+		return preamble_us + data_us + sigext_us;
+	}
+
+
+
+	default:
+		return 0u;
+	}
+}
+
+uint32_t rf_2a4m1_airtime_overhead_us(uint8_t phy, uint8_t is_2ghz, uint8_t is_block_ack)
+{
+	struct rf_2a4m1_airtime_tx_spec ack;
+	uint32_t sifs_us = is_2ghz ? 10u : 16u;
+
+	rf_2a4m1_airtime_zero(&ack, sizeof(ack));
+	ack.bytes = is_block_ack ? 32u : 14u;
+	if (phy == RF_2A4M1_AIRTIME_PHY_CCK) {
+		ack.phy = RF_2A4M1_AIRTIME_PHY_CCK;
+		ack.mcs_or_rate = 4u; /* 2 Mbps control response */
+	} else {
+		ack.phy = RF_2A4M1_AIRTIME_PHY_OFDM;
+		ack.mcs_or_rate = 12u; /* 6 Mbps control response */
+		if (is_2ghz)
+			ack.flags = RF_2A4M1_AIRTIME_F_2GHZ_SIGEXT;
+	}
+	return sifs_us + rf_2a4m1_airtime_calc_tx_us(&ack);
+}
+
+void rf_2a4m1_airtime_sched_init(struct rf_2a4m1_airtime_sched *sched, uint32_t quantum_us)
+{
+	if (!sched)
+		return;
+	rf_2a4m1_airtime_zero(sched, sizeof(*sched));
+	sched->quantum_us = (quantum_us == 0u) ? RF_2A4M1_AIRTIME_DEFAULT_QUANTUM_US : quantum_us;
+}
+
+static uint16_t rf_2a4m1_clamp_weight(uint16_t weight)
+{
+	if (weight == 0u)
+		return RF_2A4M1_AIRTIME_DEFAULT_WEIGHT;
+	if (weight < RF_2A4M1_AIRTIME_MIN_WEIGHT)
+		return RF_2A4M1_AIRTIME_MIN_WEIGHT;
+	if (weight > RF_2A4M1_AIRTIME_MAX_WEIGHT)
+		return RF_2A4M1_AIRTIME_MAX_WEIGHT;
+	return weight;
+}
+
+static int32_t rf_2a4m1_clamp_deficit(int32_t v)
+{
+	if (v > RF_2A4M1_AIRTIME_MAX_DEFICIT_US)
+		return RF_2A4M1_AIRTIME_MAX_DEFICIT_US;
+	if (v < RF_2A4M1_AIRTIME_MIN_DEFICIT_US)
+		return RF_2A4M1_AIRTIME_MIN_DEFICIT_US;
+	return v;
+}
+
+rf_2a4m1_s8021x_status rf_2a4m1_airtime_sta_add(struct rf_2a4m1_airtime_sched *sched, uint8_t sta_id, uint16_t weight)
+{
+	struct rf_2a4m1_airtime_sta *s;
+
+	if (!sched || sta_id >= RF_2A4M1_AIRTIME_MAX_STAS)
+		return RF_2A4M1_S8021X_ERR_INVAL;
+	s = &sched->stas[sta_id];
+	rf_2a4m1_airtime_zero(s, sizeof(*s));
+	s->in_use = 1u;
+	s->weight = rf_2a4m1_clamp_weight(weight);
+	return RF_2A4M1_S8021X_OK;
+}
+
+rf_2a4m1_s8021x_status rf_2a4m1_airtime_sta_del(struct rf_2a4m1_airtime_sched *sched, uint8_t sta_id)
+{
+	if (!sched || sta_id >= RF_2A4M1_AIRTIME_MAX_STAS)
+		return RF_2A4M1_S8021X_ERR_INVAL;
+	if (!sched->stas[sta_id].in_use)
+		return RF_2A4M1_S8021X_ERR_NOTFOUND;
+	rf_2a4m1_airtime_zero(&sched->stas[sta_id], sizeof(sched->stas[sta_id]));
+	return RF_2A4M1_S8021X_OK;
+}
+
+rf_2a4m1_s8021x_status rf_2a4m1_airtime_sta_set_weight(struct rf_2a4m1_airtime_sched *sched, uint8_t sta_id, uint16_t weight)
+{
+	if (!sched || sta_id >= RF_2A4M1_AIRTIME_MAX_STAS)
+		return RF_2A4M1_S8021X_ERR_INVAL;
+	if (!sched->stas[sta_id].in_use)
+		return RF_2A4M1_S8021X_ERR_NOTFOUND;
+	sched->stas[sta_id].weight = rf_2a4m1_clamp_weight(weight);
+	return RF_2A4M1_S8021X_OK;
+}
+
+static rf_2a4m1_s8021x_status rf_2a4m1_charge_common(struct rf_2a4m1_airtime_sched *sched, uint8_t sta_id,
+				   uint8_t ac, uint32_t duration_us,
+				   uint32_t now_ms, bool is_tx)
+{
+	struct rf_2a4m1_airtime_sta *s;
+	int32_t charge;
+	int64_t next;
+
+	if (!sched || sta_id >= RF_2A4M1_AIRTIME_MAX_STAS || ac >= RF_2A4M1_AIRTIME_NUM_AC)
+		return RF_2A4M1_S8021X_ERR_INVAL;
+	s = &sched->stas[sta_id];
+	if (!s->in_use)
+		return RF_2A4M1_S8021X_ERR_NOTFOUND;
+
+	/* Bound single charge to avoid int32 overflow on absurd caller values. */
+	charge = (duration_us > (uint32_t)RF_2A4M1_AIRTIME_MAX_DEFICIT_US * 4u)
+		 ? (int32_t)(RF_2A4M1_AIRTIME_MAX_DEFICIT_US * 4u)
+		 : (int32_t)duration_us;
+	next = (int64_t)s->deficit_us[ac] - (int64_t)charge;
+	s->deficit_us[ac] = rf_2a4m1_clamp_deficit((next < RF_2A4M1_AIRTIME_MIN_DEFICIT_US)
+					  ? RF_2A4M1_AIRTIME_MIN_DEFICIT_US
+					  : (int32_t)next);
+	s->last_active_ms = now_ms;
+	if (is_tx) {
+		s->tx_airtime_us[ac] += duration_us;
+		sched->total_tx_us += duration_us;
+	} else {
+		s->rx_airtime_us[ac] += duration_us;
+		sched->total_rx_us += duration_us;
+	}
+	return RF_2A4M1_S8021X_OK;
+}
+
+rf_2a4m1_s8021x_status rf_2a4m1_airtime_charge_tx(struct rf_2a4m1_airtime_sched *sched, uint8_t sta_id,
+				uint8_t ac, uint32_t duration_us, uint32_t now_ms)
+{
+	return rf_2a4m1_charge_common(sched, sta_id, ac, duration_us, now_ms, true);
+}
+
+rf_2a4m1_s8021x_status rf_2a4m1_airtime_charge_rx(struct rf_2a4m1_airtime_sched *sched, uint8_t sta_id,
+				uint8_t ac, uint32_t duration_us, uint32_t now_ms)
+{
+	return rf_2a4m1_charge_common(sched, sta_id, ac, duration_us, now_ms, false);
+}
+
+void rf_2a4m1_airtime_decay_idle(struct rf_2a4m1_airtime_sched *sched, uint32_t now_ms, uint32_t idle_timeout_ms)
+{
+	if (!sched)
+		return;
+	for (uint8_t id = 0; id < RF_2A4M1_AIRTIME_MAX_STAS; id++) {
+		struct rf_2a4m1_airtime_sta *s = &sched->stas[id];
+
+		if (!s->in_use)
+			continue;
+		if ((uint32_t)(now_ms - s->last_active_ms) < idle_timeout_ms)
+			continue;
+		for (uint8_t ac = 0; ac < RF_2A4M1_AIRTIME_NUM_AC; ac++) {
+			if (s->deficit_us[ac] > 0)
+				s->deficit_us[ac] = 0;
+		}
+	}
 }
 
 bool rf_2a4m1_ap_arp_m2u_needed(uint16_t ethertype, const uint8_t *da)

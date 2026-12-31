@@ -26,6 +26,43 @@
 static void rf_2a4m1_reorder_advance_one(struct rf_2a4m1_reorder_buf *rb);
 static void rf_2a4m1_reorder_release_front(struct rf_2a4m1_reorder_buf *rb);
 
+bool rf_2a4m1_amsdu_read_next(struct rf_2a4m1_amsdu_reader *r, rf_2a4m1_mac_addr *da, rf_2a4m1_mac_addr *sa,
+                     const uint8_t **msdu, uint16_t *msdu_len)
+{
+	if (!r)
+		return false;
+	/* A subframe needs at least the 14-octet header. */
+	if (r->pos + RF_2A4M1_AMSDU_SUBFRAME_HDR_LEN > r->len)
+		return false;
+
+	const uint8_t *h = r->buf + r->pos;
+	/* CVE-2020-24588 (FragAttacks): reject subframe whose DA matches RFC1042
+	 * (AA AA 03 00 00 00) or bridge-tunnel (AA AA 03 00 00 F8) LLC/SNAP. */
+	if (h[0] == 0xaa && h[1] == 0xaa && h[2] == 0x03 &&
+	    h[3] == 0x00 && h[4] == 0x00 && (h[5] == 0x00 || h[5] == 0xf8))
+		return false;
+
+	uint16_t len = rf_2a4m1_get_be16(h + 12);
+	if (r->pos + RF_2A4M1_AMSDU_SUBFRAME_HDR_LEN + (size_t)len > r->len)
+		return false;                       /* declared length overruns -> stop, no over-read */
+
+	if (da)       memcpy(da->a, h + 0, RF_2A4M1_ETH_ALEN);
+	if (sa)       memcpy(sa->a, h + 6, RF_2A4M1_ETH_ALEN);
+	if (msdu)     *msdu     = h + RF_2A4M1_AMSDU_SUBFRAME_HDR_LEN;
+	if (msdu_len) *msdu_len = len;
+
+	r->pos += RF_2A4M1_AMSDU_SUBFRAME_HDR_LEN + len;
+
+	/* Skip inter-subframe padding to the next 4-octet boundary — but only if more bytes
+	 * remain (the last subframe carries none). A pad run that itself overruns is treated
+	 * as clean end-of-buffer. */
+	if (r->pos < r->len && (r->pos & 0x3)) {
+		size_t pad = 4 - (r->pos & 0x3);
+		r->pos = (r->pos + pad <= r->len) ? r->pos + pad : r->len;
+	}
+	return true;
+}
+
 size_t rf_2a4m1_ba_build_addba_req(uint8_t *out, size_t cap, uint8_t dialog_token, uint8_t tid,
                           bool amsdu, bool immediate, uint16_t buf_size,
                           uint16_t timeout, uint16_t ssn)

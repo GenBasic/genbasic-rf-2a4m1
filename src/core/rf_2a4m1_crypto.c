@@ -40,6 +40,43 @@ struct rf_2a4m1_gcm_cipher {
 };
 #define RF_2A4M1_SAE_HNP_MIN_ITER 40
 #define RF_2A4M1_SAE_COMMIT_TRIES 16
+#define RF_2A4M1_SHA1_W(i) (w[(i) & 15] = rf_2a4m1_rol32(w[((i) + 13) & 15] ^ w[((i) + 8) & 15] ^ \
+                                       w[((i) + 2) & 15] ^ w[(i) & 15], 1))
+#define RF_2A4M1_SHA1_R0(v, w0, x, y, z, i) do { \
+	(z) += (((w0) & ((x) ^ (y))) ^ (y)) + w[(i)] + 0x5A827999u + rf_2a4m1_rol32((v), 5); \
+	(w0) = rf_2a4m1_rol32((w0), 30); \
+} while (0)
+#define RF_2A4M1_SHA1_R1(v, w0, x, y, z, i) do { \
+	(z) += (((w0) & ((x) ^ (y))) ^ (y)) + RF_2A4M1_SHA1_W(i) + 0x5A827999u + rf_2a4m1_rol32((v), 5); \
+	(w0) = rf_2a4m1_rol32((w0), 30); \
+} while (0)
+#define RF_2A4M1_SHA1_R2(v, w0, x, y, z, i) do { \
+	(z) += ((w0) ^ (x) ^ (y)) + RF_2A4M1_SHA1_W(i) + 0x6ED9EBA1u + rf_2a4m1_rol32((v), 5); \
+	(w0) = rf_2a4m1_rol32((w0), 30); \
+} while (0)
+#define RF_2A4M1_SHA1_R3(v, w0, x, y, z, i) do { \
+	(z) += ((((w0) | (x)) & (y)) | ((w0) & (x))) + RF_2A4M1_SHA1_W(i) + 0x8F1BBCDCu + rf_2a4m1_rol32((v), 5); \
+	(w0) = rf_2a4m1_rol32((w0), 30); \
+} while (0)
+#define RF_2A4M1_SHA1_R4(v, w0, x, y, z, i) do { \
+	(z) += ((w0) ^ (x) ^ (y)) + RF_2A4M1_SHA1_W(i) + 0xCA62C1D6u + rf_2a4m1_rol32((v), 5); \
+	(w0) = rf_2a4m1_rol32((w0), 30); \
+} while (0)
+#define RF_2A4M1_SHA256_S0(x) (rf_2a4m1_ror32((x), 2) ^ rf_2a4m1_ror32((x), 13) ^ rf_2a4m1_ror32((x), 22))
+#define RF_2A4M1_SHA256_S1(x) (rf_2a4m1_ror32((x), 6) ^ rf_2a4m1_ror32((x), 11) ^ rf_2a4m1_ror32((x), 25))
+#define RF_2A4M1_SHA256_CH(x, y, z)  (((x) & (y)) ^ ((~(x)) & (z)))
+#define RF_2A4M1_SHA256_MAJ(x, y, z) (((x) & (y)) ^ ((x) & (z)) ^ ((y) & (z)))
+#define RF_2A4M1_SHA256_SIG0(x) (rf_2a4m1_ror32((x), 7) ^ rf_2a4m1_ror32((x), 18) ^ ((x) >> 3))
+#define RF_2A4M1_SHA256_SIG1(x) (rf_2a4m1_ror32((x), 17) ^ rf_2a4m1_ror32((x), 19) ^ ((x) >> 10))
+#define RF_2A4M1_SHA256_STEP(a, b, cc, d, e, f, g, h, kv, wv) do { \
+	uint32_t _t1 = (h) + RF_2A4M1_SHA256_S1(e) + RF_2A4M1_SHA256_CH(e, f, g) + (kv) + (wv); \
+	uint32_t _t2 = RF_2A4M1_SHA256_S0(a) + RF_2A4M1_SHA256_MAJ(a, b, cc); \
+	(d) += _t1; \
+	(h) = _t1 + _t2; \
+} while (0)
+#define RF_2A4M1_SHA256_EXP(i) \
+	(w[(i)] += RF_2A4M1_SHA256_SIG0(w[((i) + 1) & 15]) + w[((i) + 9) & 15] + \
+	           RF_2A4M1_SHA256_SIG1(w[((i) + 14) & 15]))
 
 /* file-local forward declarations */
 __attribute__((__noinline__))
@@ -54,7 +91,6 @@ static bool rf_2a4m1_build_seed(bool use_df, uint8_t seed[CTR_DRBG_SEEDLEN],
                        const uint8_t *c, size_t c_len);
 static bool rf_2a4m1_draw_seed(uint8_t entropy[RF_2A4M1_CR_ENTROPY_LEN], uint8_t nonce[RF_2A4M1_CR_NONCE_LEN]);
 static bool rf_2a4m1_ensure_ready(void);
-static bool rf_2a4m1_fe_is_square(const rf_2a4m1_fe a);
 static bool rf_2a4m1_jac_is_inf(const struct rf_2a4m1_jac *p);
 static bool rf_2a4m1_jac_to_affine(rf_2a4m1_fe x, rf_2a4m1_fe y, const struct rf_2a4m1_jac *p);
 static bool rf_2a4m1_load_point(struct rf_2a4m1_jac *P, const uint8_t pt[64]);
@@ -187,7 +223,6 @@ static void rf_2a4m1_fe_cond_sub_mod(uint32_t r[8], const uint32_t t[8], uint32_
 static void rf_2a4m1_fe_from_mont(rf_2a4m1_fe r, const rf_2a4m1_fe a);
 static void rf_2a4m1_fe_inv(rf_2a4m1_fe r, const rf_2a4m1_fe a);
 static void rf_2a4m1_fe_mul(rf_2a4m1_fe r, const rf_2a4m1_fe a, const rf_2a4m1_fe b);
-static void rf_2a4m1_fe_pow(rf_2a4m1_fe r, const rf_2a4m1_fe a, const uint32_t exp[8]);
 static void rf_2a4m1_fe_reduce_once(rf_2a4m1_fe r, const rf_2a4m1_fe a);
 static void rf_2a4m1_fe_set(rf_2a4m1_fe r, const uint32_t a[8]);
 static void rf_2a4m1_fe_sqr(rf_2a4m1_fe r, const rf_2a4m1_fe a);
@@ -234,8 +269,8 @@ static void rf_2a4m1_sae_cn(const uint8_t kck[RF_2A4M1_SAE_KEY_LEN], uint16_t se
                    const uint8_t *sc1, const uint8_t *el1,
                    const uint8_t *sc2, const uint8_t *el2, uint8_t out[RF_2A4M1_SAE_KEY_LEN]);
 static void rf_2a4m1_sha1_block(struct rf_2a4m1_sha1_ctx *c, const uint8_t *p);
-static void rf_2a4m1_sha1_compress_20(uint32_t h[5], const uint32_t msg5[5], uint32_t w[80]);
-static void rf_2a4m1_sha1_compress_words(uint32_t h[5], uint32_t w[80]);
+static void rf_2a4m1_sha1_compress_20(uint32_t h[5], const uint32_t msg5[5], uint32_t w[16]);
+static void rf_2a4m1_sha1_compress_words(uint32_t h[5], uint32_t w[16]);
 static void rf_2a4m1_sha1_hmac_precompute(const uint8_t *rf_2a4m1_key, size_t key_len,
                                  uint32_t ipad_h[5], uint32_t opad_h[5]);
 static void rf_2a4m1_sha1_sw_final(struct rf_2a4m1_sha1_ctx *c, uint8_t out[RF_2A4M1_SHA1_DIGEST_LEN]);
@@ -870,13 +905,23 @@ void rf_2a4m1_aes128_cmac_vec(const uint8_t rf_2a4m1_key[RF_2A4M1_AES128_KEY_LEN
 	 * takes a subkey first. */
 	memset(x, 0, 16);
 	for (size_t s = 0; s < nseg; s++) {
-		for (size_t i = 0; i < seg_len[s]; i++) {
-			x[fill++] ^= seg[s][i];
-			left--;
-			if (fill == 16 && left) {
-				rf_2a4m1_aes128_encrypt_block(&c, x, l);
-				memcpy(x, l, 16);
-				fill = 0;
+		size_t i = 0;
+		const uint8_t *p = seg[s];
+		size_t slen = seg_len[s];
+		while (i < slen) {
+			if (fill == 0 && slen - i >= 16 && left > 16) {
+				for (int j = 0; j < 16; j++)
+					x[j] ^= p[i + (size_t)j];
+				rf_2a4m1_aes128_encrypt_block(&c, x, x);
+				i += 16;
+				left -= 16;
+			} else {
+				x[fill++] ^= p[i++];
+				left--;
+				if (fill == 16 && left) {
+					rf_2a4m1_aes128_encrypt_block(&c, x, x);
+					fill = 0;
+				}
 			}
 		}
 	}
@@ -912,13 +957,23 @@ void rf_2a4m1_aes256_cmac_vec(const uint8_t rf_2a4m1_key[RF_2A4M1_AES256_KEY_LEN
 
 	memset(x, 0, 16);
 	for (size_t s = 0; s < nseg; s++) {
-		for (size_t i = 0; i < seg_len[s]; i++) {
-			x[fill++] ^= seg[s][i];
-			left--;
-			if (fill == 16 && left) {
-				rf_2a4m1_aes256_encrypt_block(&c, x, l);
-				memcpy(x, l, 16);
-				fill = 0;
+		size_t i = 0;
+		const uint8_t *p = seg[s];
+		size_t slen = seg_len[s];
+		while (i < slen) {
+			if (fill == 0 && slen - i >= 16 && left > 16) {
+				for (int j = 0; j < 16; j++)
+					x[j] ^= p[i + (size_t)j];
+				rf_2a4m1_aes256_encrypt_block(&c, x, x);
+				i += 16;
+				left -= 16;
+			} else {
+				x[fill++] ^= p[i++];
+				left--;
+				if (fill == 16 && left) {
+					rf_2a4m1_aes256_encrypt_block(&c, x, x);
+					fill = 0;
+				}
 			}
 		}
 	}
@@ -947,13 +1002,12 @@ size_t rf_2a4m1_aes_key_wrap(const uint8_t kek[RF_2A4M1_AES128_KEY_LEN],
 	struct rf_2a4m1_aes128_ctx c;
 	rf_2a4m1_aes128_init(&c, kek);
 
-	uint8_t a[8];
+	uint8_t a[8], blk[16], enc[16];
 	memcpy(a, RF_2A4M1_KW_IV, 8);
 	memcpy(out + 8, in, in_len);           /* R[1..n] laid out after the 8-byte A */
 
 	for (int j = 0; j <= 5; j++) {
 		for (size_t i = 1; i <= nblk; i++) {
-			uint8_t blk[16], enc[16];
 			memcpy(blk, a, 8);
 			memcpy(blk + 8, out + 8 * i, 8);
 			rf_2a4m1_aes128_encrypt_block(&c, blk, enc);
@@ -966,6 +1020,8 @@ size_t rf_2a4m1_aes_key_wrap(const uint8_t kek[RF_2A4M1_AES128_KEY_LEN],
 	}
 	memcpy(out, a, 8);
 	rf_2a4m1_crypto_wipe(&c, sizeof c);
+	rf_2a4m1_crypto_wipe(blk, sizeof blk);
+	rf_2a4m1_crypto_wipe(enc, sizeof enc);
 	return in_len + 8;
 }
 
@@ -2557,18 +2613,6 @@ static void rf_2a4m1_fe_from_mont(rf_2a4m1_fe r, const rf_2a4m1_fe a)
 	rf_2a4m1_fe_mul(r, a, one);
 }
 
-static void rf_2a4m1_fe_pow(rf_2a4m1_fe r, const rf_2a4m1_fe a, const uint32_t exp[8])
-{
-	rf_2a4m1_fe acc;
-	rf_2a4m1_fe_set(acc, RF_2A4M1_MONT_ONE);
-	for (int i = 255; i >= 0; i--) {
-		rf_2a4m1_fe_sqr(acc, acc);
-		if ((exp[i / 32] >> (i % 32)) & 1)
-			rf_2a4m1_fe_mul(acc, acc, a);
-	}
-	rf_2a4m1_fe_set(r, acc);
-}
-
 static void rf_2a4m1_fe_sqr_n(rf_2a4m1_fe r, const rf_2a4m1_fe a, int n)
 {
 	rf_2a4m1_fe_set(r, a);
@@ -2937,29 +2981,37 @@ bool rf_2a4m1_p256_ecdh(const uint8_t priv[RF_2A4M1_P256_SCALAR_LEN], const uint
 	return true;
 }
 
-static const uint32_t RF_2A4M1_FW_SWAP32 RF_2A4M1_EXP_P_MINUS_1_HALF[8] = {
-	0xffffffffu, 0xffffffffu, 0x7fffffffu, 0x00000000u,
-	0x00000000u, 0x80000000u, 0x80000000u, 0x7fffffffu
-};
-
-static const uint32_t RF_2A4M1_FW_SWAP32 RF_2A4M1_EXP_P_PLUS_1_QUARTER[8] = {
-	0x00000000u, 0x00000000u, 0x40000000u, 0x00000000u,
-	0x00000000u, 0x40000000u, 0xc0000000u, 0x3fffffffu
-};
-
-static bool rf_2a4m1_fe_is_square(const rf_2a4m1_fe a)
+static void rf_2a4m1_fe_sqrt(rf_2a4m1_fe r, const rf_2a4m1_fe a)
 {
-	/* No early return on zero: it made the Euler-criterion fe_pow conditional on the INPUT, and
-	 * this is called from p256_sswu on password-derived data. Zero is a legendre-symbol special
-	 * case, not a fast path -- compute unconditionally and fold it into the result. */
-	rf_2a4m1_fe t;
-	rf_2a4m1_fe_pow(t, a, RF_2A4M1_EXP_P_MINUS_1_HALF);
-	uint32_t is_one  = rf_2a4m1_fe_eq(t, RF_2A4M1_MONT_ONE) ? 1u : 0u;
-	uint32_t is_zero = rf_2a4m1_fe_is_zero(a) ? 1u : 0u;
-	return (is_one | is_zero) != 0u;
+	rf_2a4m1_fe t2, t3, t6, t12, t15, t30, t32, acc;
+
+	rf_2a4m1_fe_sqr(acc, a);          rf_2a4m1_fe_mul(t2, acc, a);      /* 2^2 - 1 */
+	rf_2a4m1_fe_sqr(acc, t2);         rf_2a4m1_fe_mul(t3, acc, a);      /* 2^3 - 1 */
+	rf_2a4m1_fe_sqr_n(acc, t3, 3);    rf_2a4m1_fe_mul(t6, acc, t3);     /* 2^6 - 1 */
+	rf_2a4m1_fe_sqr_n(acc, t6, 6);    rf_2a4m1_fe_mul(t12, acc, t6);    /* 2^12 - 1 */
+	rf_2a4m1_fe_sqr_n(acc, t12, 3);   rf_2a4m1_fe_mul(t15, acc, t3);    /* 2^15 - 1 */
+	rf_2a4m1_fe_sqr_n(acc, t15, 15);  rf_2a4m1_fe_mul(t30, acc, t15);   /* 2^30 - 1 */
+	rf_2a4m1_fe_sqr_n(acc, t30, 2);   rf_2a4m1_fe_mul(t32, acc, t2);    /* 2^32 - 1 */
+
+	rf_2a4m1_fe_sqr_n(acc, t32, 32);  rf_2a4m1_fe_mul(acc, acc, a);     /* << 32 | 1 */
+	rf_2a4m1_fe_sqr_n(acc, acc, 96);  rf_2a4m1_fe_mul(acc, acc, a);     /* << 96 | 1 */
+	rf_2a4m1_fe_sqr_n(r, acc, 94);                             /* << 94 = (p+1)/4 */
 }
 
-static void rf_2a4m1_fe_sqrt(rf_2a4m1_fe r, const rf_2a4m1_fe a) { rf_2a4m1_fe_pow(r, a, RF_2A4M1_EXP_P_PLUS_1_QUARTER); }
+static const uint32_t RF_2A4M1_FW_SWAP32 RF_2A4M1_MONT_NEG_B_DIV_A[8] = {
+	0x6341949fu, 0x9d899fcbu, 0x7d816585u, 0x8efaac9au,
+	0xa7b5ba47u, 0xa1e0b58eu, 0x01826d67u, 0xf4100209u
+};
+
+static const uint32_t RF_2A4M1_FW_SWAP32 RF_2A4M1_MONT_B_DIV_ZA[8] = {
+	0xf0535ba9u, 0x5c8dc32du, 0x8c8cf08du, 0xc17f77a9u,
+	0x43f892a0u, 0x7696788eu, 0x99c03e24u, 0x98680033u
+};
+
+static const uint32_t RF_2A4M1_FW_SWAP32 RF_2A4M1_MONT_SQRT_NEG_Z3[8] = {
+	0xf64fdbe7u, 0x53e43951u, 0x966a1a66u, 0xb2806c63u,
+	0x3298bf50u, 0x1ac5d59cu, 0xba997e27u, 0xa3323851u
+};
 
 static int rf_2a4m1_fe_sgn0(const rf_2a4m1_fe a)
 {
@@ -3078,9 +3130,12 @@ void rf_2a4m1_p256_scalar_add_n(const uint8_t a[32], const uint8_t b[32], uint8_
 
 bool rf_2a4m1_p256_sswu(const uint8_t u_be[32], uint8_t out[64])
 {
-	/* Reuse scratch fe locals (10 arrays instead of 35) so KASAN builds stay well
-	 * below CONFIG_FRAME_WARN=2048 and firmware stacks stay compact. */
-	rf_2a4m1_fe rf_2a4m1_u, A, Z, rf_2a4m1_zero, Zu2, x1, gx1, x2, gx2, t1;
+	/* Reuse scratch fe locals (10 arrays) so KASAN builds stay well below
+	 * CONFIG_FRAME_WARN=2048 and firmware stacks stay compact. Fully branchless:
+	 * precomputed -B/A and B/(Z*A) eliminate fe_inv(A) and the denom==0 branch,
+	 * and the single-sqrt identity y2 = sqrt(-Z^3) * u^3 * sqrt(gx1) avoids a
+	 * second exponentiation and fe_is_square(). */
+	rf_2a4m1_fe rf_2a4m1_u, A, Z, rf_2a4m1_zero, Zu2, x1, gx1, x2, u3, t1;
 	uint32_t u_lsb;
 
 	rf_2a4m1_be_to_fe(rf_2a4m1_u, u_be);
@@ -3095,54 +3150,39 @@ bool rf_2a4m1_p256_sswu(const uint8_t u_be[32], uint8_t out[64])
 	rf_2a4m1_fe_sub(Z, rf_2a4m1_zero, x1);                                                 /* Z = -10 */
 
 	rf_2a4m1_fe_sqr(rf_2a4m1_u, t1);                                                       /* u = u2 */
-	rf_2a4m1_fe_sqr(t1, rf_2a4m1_u);                                                       /* t1 = u4 */
+	rf_2a4m1_fe_mul(u3, rf_2a4m1_u, t1);                                                   /* u3 = u^3 */
 	rf_2a4m1_fe_mul(Zu2, Z, rf_2a4m1_u);                                                   /* Zu2 = Z*u2 */
-	rf_2a4m1_fe_mul(rf_2a4m1_u, Z, Z); rf_2a4m1_fe_mul(rf_2a4m1_u, rf_2a4m1_u, t1);                                   /* u = Z^2*u4 */
-	rf_2a4m1_fe_add(t1, rf_2a4m1_u, Zu2);                                                  /* t1 = denom */
+	rf_2a4m1_fe_sqr(t1, Zu2);                                                     /* t1 = Z^2*u4 */
+	rf_2a4m1_fe_add(t1, t1, Zu2);                                                 /* t1 = denom */
 	rf_2a4m1_fe_inv(rf_2a4m1_u, t1);                                                       /* u = tv1 = inv0(denom) */
 
-	if (rf_2a4m1_fe_is_zero(rf_2a4m1_u)) {               /* denom == 0 -> x1 = B / (Z*A) */
-		rf_2a4m1_fe_mul(t1, Z, A);
-		rf_2a4m1_fe_inv(gx1, t1);
-		rf_2a4m1_fe_mul(x1, RF_2A4M1_MONT_B, gx1);
-	} else {
-		rf_2a4m1_fe_sub(t1, rf_2a4m1_zero, RF_2A4M1_MONT_B);      /* -B */
-		rf_2a4m1_fe_inv(gx1, A);                /* 1/A */
-		rf_2a4m1_fe_mul(x2, t1, gx1);           /* -B/A */
-		rf_2a4m1_fe_add(t1, RF_2A4M1_MONT_ONE, rf_2a4m1_u);       /* 1 + tv1 */
-		rf_2a4m1_fe_mul(x1, x2, t1);            /* (-B/A)*(1 + tv1) */
-	}
+	rf_2a4m1_fe_add(t1, RF_2A4M1_MONT_ONE, rf_2a4m1_u);                                             /* 1 + tv1 */
+	rf_2a4m1_fe_mul(x1, RF_2A4M1_MONT_NEG_B_DIV_A, t1);                                    /* (-B/A)*(1 + tv1) */
+	rf_2a4m1_fe_cmov(x1, RF_2A4M1_MONT_B_DIV_ZA, rf_2a4m1_fe_is_zero(rf_2a4m1_u));                           /* denom==0 -> B/(Z*A) */
 
 	rf_2a4m1_fe_sqr(rf_2a4m1_u, x1); rf_2a4m1_fe_mul(t1, rf_2a4m1_u, x1);                                    /* t1 = x1^3 */
 	rf_2a4m1_fe_mul(rf_2a4m1_u, A, x1);                                                    /* u = A*x1 */
 	rf_2a4m1_fe_add(gx1, t1, rf_2a4m1_u); rf_2a4m1_fe_add(gx1, gx1, RF_2A4M1_MONT_B);
 
 	rf_2a4m1_fe_mul(x2, Zu2, x1);
-	rf_2a4m1_fe_sqr(rf_2a4m1_u, x2); rf_2a4m1_fe_mul(t1, rf_2a4m1_u, x2);                                    /* t1 = x2^3 */
-	rf_2a4m1_fe_mul(rf_2a4m1_u, A, x2);                                                    /* u = A*x2 */
-	rf_2a4m1_fe_add(gx2, t1, rf_2a4m1_u); rf_2a4m1_fe_add(gx2, gx2, RF_2A4M1_MONT_B);
 
-	/* BRANCHLESS candidate selection and sign fix. Both conditionals here selected on
-	 * PASSWORD-DERIVED data, on the PWE path the core SME hardcodes -- H2E exists precisely to
-	 * remove the password-dependent timing that Hunting-and-Pecking has, and a branch here gives
-	 * some of it back. Measured before this change at max |t| = 69.5 over 2.9M samples (dudect
-	 * `saeh2e`), growing as sqrt(N) from 18.0 at 208k, which is a real signal rather than noise.
-	 *
-	 * Select the INPUT with fe_cmov and take ONE square root, rather than branching to one of two
-	 * fe_sqrt calls: same cost as before (fe_is_square already spends an fe_pow, fe_sqrt another),
-	 * no data-dependent control flow. The sign fix computes the negation unconditionally and
-	 * cmov-selects it. */
-	uint32_t sq = rf_2a4m1_fe_is_square(gx1) ? 1u : 0u;
-	rf_2a4m1_fe_cmov(x2,  x1,  sq);                                               /* x2  = x */
-	rf_2a4m1_fe_cmov(gx2, gx1, sq);                                               /* gx2 = gx */
-	rf_2a4m1_fe_sqrt(rf_2a4m1_u, gx2);                                                     /* u   = y */
+	/* Single-sqrt branchless candidate selection:
+	 * s = gx1^((p+1)/4). If s^2 == gx1 then y = s, x = x1; else s^2 == -gx1
+	 * so y2 = sqrt(-Z^3) * u^3 * s satisfies y2^2 = Z^3 * u^6 * gx1 = gx2. */
+	rf_2a4m1_fe_sqrt(rf_2a4m1_u, gx1);                                                     /* u = s */
+	rf_2a4m1_fe_sqr(t1, rf_2a4m1_u);
+	uint32_t sq = rf_2a4m1_fe_eq(t1, gx1) ? 1u : 0u;
+	rf_2a4m1_fe_mul(t1, RF_2A4M1_MONT_SQRT_NEG_Z3, u3);
+	rf_2a4m1_fe_mul(gx1, t1, rf_2a4m1_u);                                                  /* gx1 = y2 */
+	rf_2a4m1_fe_cmov(x2, x1, sq);                                                 /* x2 = x */
+	rf_2a4m1_fe_cmov(gx1, rf_2a4m1_u, sq);                                                 /* gx1 = y */
 
-	rf_2a4m1_fe_sub(t1, rf_2a4m1_zero, rf_2a4m1_u);                                                 /* t1  = -y (always computed) */
-	uint32_t neg = ((int)u_lsb != rf_2a4m1_fe_sgn0(rf_2a4m1_u)) ? 1u : 0u;                 /* sgn0(u): NORMAL-domain u LSB */
-	rf_2a4m1_fe_cmov(rf_2a4m1_u, t1, neg);
+	rf_2a4m1_fe_sub(t1, rf_2a4m1_zero, gx1);                                               /* t1 = -y */
+	uint32_t neg = ((int)u_lsb != rf_2a4m1_fe_sgn0(gx1)) ? 1u : 0u;
+	rf_2a4m1_fe_cmov(gx1, t1, neg);
 	rf_2a4m1_fe_from_mont(t1, x2);
 	rf_2a4m1_fe_to_be(out, t1);
-	rf_2a4m1_fe_from_mont(t1, rf_2a4m1_u);
+	rf_2a4m1_fe_from_mont(t1, gx1);
 	rf_2a4m1_fe_to_be(out + 32, t1);
 	return true;
 }
@@ -3158,9 +3198,10 @@ bool rf_2a4m1_p256_point_from_x(const uint8_t x_be[32], uint8_t out[64])
 	rf_2a4m1_fe_add(three_x, xm, xm); rf_2a4m1_fe_add(three_x, three_x, xm);    /* 3x           */
 	rf_2a4m1_fe_sub(t, x3, three_x);                                   /* x^3 - 3x     */
 	rf_2a4m1_fe_add(rhs, t, RF_2A4M1_MONT_B);                                   /* x^3 - 3x + b */
-	if (!rf_2a4m1_fe_is_square(rhs))
-		return false;
 	rf_2a4m1_fe_sqrt(y, rhs);
+	rf_2a4m1_fe_sqr(t, y);
+	if (!rf_2a4m1_fe_eq(t, rhs))
+		return false;
 	if (rf_2a4m1_fe_sgn0(y) != 0) {                                    /* select the even root */
 		rf_2a4m1_fe rf_2a4m1_zero, ny;
 		rf_2a4m1_fe_zero(rf_2a4m1_zero);
@@ -4174,38 +4215,77 @@ static void rf_2a4m1_sha1_sw_init(struct rf_2a4m1_sha1_ctx *c)
 	c->buf_len = 0;
 }
 
-static void rf_2a4m1_sha1_compress_words(uint32_t h[5], uint32_t w[80])
+static void rf_2a4m1_sha1_compress_words(uint32_t h[5], uint32_t w[16])
 {
-	for (int i = 16; i < 80; i++)
-		w[i] = rf_2a4m1_rol32(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+#define RF_2A4M1_SHA1_W(i) (w[(i) & 15] = rf_2a4m1_rol32(w[((i) + 13) & 15] ^ w[((i) + 8) & 15] ^ \
+                                       w[((i) + 2) & 15] ^ w[(i) & 15], 1))
+#define RF_2A4M1_SHA1_R0(v, w0, x, y, z, i) do { \
+	(z) += (((w0) & ((x) ^ (y))) ^ (y)) + w[(i)] + 0x5A827999u + rf_2a4m1_rol32((v), 5); \
+	(w0) = rf_2a4m1_rol32((w0), 30); \
+} while (0)
+#define RF_2A4M1_SHA1_R1(v, w0, x, y, z, i) do { \
+	(z) += (((w0) & ((x) ^ (y))) ^ (y)) + RF_2A4M1_SHA1_W(i) + 0x5A827999u + rf_2a4m1_rol32((v), 5); \
+	(w0) = rf_2a4m1_rol32((w0), 30); \
+} while (0)
+#define RF_2A4M1_SHA1_R2(v, w0, x, y, z, i) do { \
+	(z) += ((w0) ^ (x) ^ (y)) + RF_2A4M1_SHA1_W(i) + 0x6ED9EBA1u + rf_2a4m1_rol32((v), 5); \
+	(w0) = rf_2a4m1_rol32((w0), 30); \
+} while (0)
+#define RF_2A4M1_SHA1_R3(v, w0, x, y, z, i) do { \
+	(z) += ((((w0) | (x)) & (y)) | ((w0) & (x))) + RF_2A4M1_SHA1_W(i) + 0x8F1BBCDCu + rf_2a4m1_rol32((v), 5); \
+	(w0) = rf_2a4m1_rol32((w0), 30); \
+} while (0)
+#define RF_2A4M1_SHA1_R4(v, w0, x, y, z, i) do { \
+	(z) += ((w0) ^ (x) ^ (y)) + RF_2A4M1_SHA1_W(i) + 0xCA62C1D6u + rf_2a4m1_rol32((v), 5); \
+	(w0) = rf_2a4m1_rol32((w0), 30); \
+} while (0)
 
 	uint32_t a = h[0], b = h[1], d = h[2], e = h[3], f = h[4];
-	for (int i = 0; i < 20; i++) {
-		uint32_t tmp = rf_2a4m1_rol32(a, 5) + ((b & d) | (~b & e)) + f + 0x5A827999u + w[i];
-		f = e; e = d; d = rf_2a4m1_rol32(b, 30); b = a; a = tmp;
+
+	RF_2A4M1_SHA1_R0(a, b, d, e, f, 0);  RF_2A4M1_SHA1_R0(f, a, b, d, e, 1);
+	RF_2A4M1_SHA1_R0(e, f, a, b, d, 2);  RF_2A4M1_SHA1_R0(d, e, f, a, b, 3);
+	RF_2A4M1_SHA1_R0(b, d, e, f, a, 4);  RF_2A4M1_SHA1_R0(a, b, d, e, f, 5);
+	RF_2A4M1_SHA1_R0(f, a, b, d, e, 6);  RF_2A4M1_SHA1_R0(e, f, a, b, d, 7);
+	RF_2A4M1_SHA1_R0(d, e, f, a, b, 8);  RF_2A4M1_SHA1_R0(b, d, e, f, a, 9);
+	RF_2A4M1_SHA1_R0(a, b, d, e, f, 10); RF_2A4M1_SHA1_R0(f, a, b, d, e, 11);
+	RF_2A4M1_SHA1_R0(e, f, a, b, d, 12); RF_2A4M1_SHA1_R0(d, e, f, a, b, 13);
+	RF_2A4M1_SHA1_R0(b, d, e, f, a, 14); RF_2A4M1_SHA1_R0(a, b, d, e, f, 15);
+	RF_2A4M1_SHA1_R1(f, a, b, d, e, 16); RF_2A4M1_SHA1_R1(e, f, a, b, d, 17);
+	RF_2A4M1_SHA1_R1(d, e, f, a, b, 18); RF_2A4M1_SHA1_R1(b, d, e, f, a, 19);
+
+	for (int i = 20; i < 40; i += 5) {
+		RF_2A4M1_SHA1_R2(a, b, d, e, f, i + 0); RF_2A4M1_SHA1_R2(f, a, b, d, e, i + 1);
+		RF_2A4M1_SHA1_R2(e, f, a, b, d, i + 2); RF_2A4M1_SHA1_R2(d, e, f, a, b, i + 3);
+		RF_2A4M1_SHA1_R2(b, d, e, f, a, i + 4);
 	}
-	for (int i = 20; i < 40; i++) {
-		uint32_t tmp = rf_2a4m1_rol32(a, 5) + (b ^ d ^ e) + f + 0x6ED9EBA1u + w[i];
-		f = e; e = d; d = rf_2a4m1_rol32(b, 30); b = a; a = tmp;
+	for (int i = 40; i < 60; i += 5) {
+		RF_2A4M1_SHA1_R3(a, b, d, e, f, i + 0); RF_2A4M1_SHA1_R3(f, a, b, d, e, i + 1);
+		RF_2A4M1_SHA1_R3(e, f, a, b, d, i + 2); RF_2A4M1_SHA1_R3(d, e, f, a, b, i + 3);
+		RF_2A4M1_SHA1_R3(b, d, e, f, a, i + 4);
 	}
-	for (int i = 40; i < 60; i++) {
-		uint32_t tmp = rf_2a4m1_rol32(a, 5) + ((b & d) | (b & e) | (d & e)) + f + 0x8F1BBCDCu + w[i];
-		f = e; e = d; d = rf_2a4m1_rol32(b, 30); b = a; a = tmp;
+	for (int i = 60; i < 80; i += 5) {
+		RF_2A4M1_SHA1_R4(a, b, d, e, f, i + 0); RF_2A4M1_SHA1_R4(f, a, b, d, e, i + 1);
+		RF_2A4M1_SHA1_R4(e, f, a, b, d, i + 2); RF_2A4M1_SHA1_R4(d, e, f, a, b, i + 3);
+		RF_2A4M1_SHA1_R4(b, d, e, f, a, i + 4);
 	}
-	for (int i = 60; i < 80; i++) {
-		uint32_t tmp = rf_2a4m1_rol32(a, 5) + (b ^ d ^ e) + f + 0xCA62C1D6u + w[i];
-		f = e; e = d; d = rf_2a4m1_rol32(b, 30); b = a; a = tmp;
-	}
+
 	h[0] += a; h[1] += b; h[2] += d; h[3] += e; h[4] += f;
+#undef RF_2A4M1_SHA1_R4
+#undef RF_2A4M1_SHA1_R3
+#undef RF_2A4M1_SHA1_R2
+#undef RF_2A4M1_SHA1_R1
+#undef RF_2A4M1_SHA1_R0
+#undef RF_2A4M1_SHA1_W
 }
 
 static void rf_2a4m1_sha1_block(struct rf_2a4m1_sha1_ctx *c, const uint8_t *p)
 {
-	uint32_t w[80] = {0};   /* zero-init keeps -fanalyzer's partial-init model quiet */
+	uint32_t w[16];
 	for (int i = 0; i < 16; i++)
 		w[i] = ((uint32_t)p[i * 4] << 24) | ((uint32_t)p[i * 4 + 1] << 16) |
 		       ((uint32_t)p[i * 4 + 2] << 8) | (uint32_t)p[i * 4 + 3];
 	rf_2a4m1_sha1_compress_words(c->h, w);
+	rf_2a4m1_crypto_wipe(w, sizeof w);
 }
 
 static void rf_2a4m1_sha1_sw_update(struct rf_2a4m1_sha1_ctx *c, const uint8_t *data, size_t len)
@@ -4335,7 +4415,7 @@ static void rf_2a4m1_sha1_hmac_precompute(const uint8_t *rf_2a4m1_key, size_t ke
 	rf_2a4m1_crypto_wipe(&c, sizeof c);
 }
 
-static void rf_2a4m1_sha1_compress_20(uint32_t h[5], const uint32_t msg5[5], uint32_t w[80])
+static void rf_2a4m1_sha1_compress_20(uint32_t h[5], const uint32_t msg5[5], uint32_t w[16])
 {
 	w[0] = msg5[0]; w[1] = msg5[1]; w[2] = msg5[2]; w[3] = msg5[3]; w[4] = msg5[4];
 	w[5] = 0x80000000u;
@@ -4356,7 +4436,7 @@ void rf_2a4m1_pbkdf2_hmac_sha1(const uint8_t *pw, size_t pw_len,
 	/* Precompute HMAC inner/outer SHA-1 5-word states once (cuts compressions in half
 	 * and runs U_2..U_iter directly on 5-word state without byte repacking). */
 	uint8_t kbuf[RF_2A4M1_SHA1_BLOCK_LEN];
-	uint32_t ipad_h[5], opad_h[5], w[80] = {0};
+	uint32_t ipad_h[5], opad_h[5], w[16] = {0};
 	struct rf_2a4m1_sha1_ctx c;
 
 	memset(kbuf, 0, sizeof kbuf);
@@ -4547,28 +4627,77 @@ static uint32_t rf_2a4m1_ror32(uint32_t x, unsigned n) { return (x >> n) | (x <<
 
 static void rf_2a4m1_sha256_block(struct rf_2a4m1_sha256_ctx *c, const uint8_t *p)
 {
-	uint32_t w[64] = {0};
+#define RF_2A4M1_SHA256_S0(x) (rf_2a4m1_ror32((x), 2) ^ rf_2a4m1_ror32((x), 13) ^ rf_2a4m1_ror32((x), 22))
+#define RF_2A4M1_SHA256_S1(x) (rf_2a4m1_ror32((x), 6) ^ rf_2a4m1_ror32((x), 11) ^ rf_2a4m1_ror32((x), 25))
+#define RF_2A4M1_SHA256_CH(x, y, z)  (((x) & (y)) ^ ((~(x)) & (z)))
+#define RF_2A4M1_SHA256_MAJ(x, y, z) (((x) & (y)) ^ ((x) & (z)) ^ ((y) & (z)))
+#define RF_2A4M1_SHA256_SIG0(x) (rf_2a4m1_ror32((x), 7) ^ rf_2a4m1_ror32((x), 18) ^ ((x) >> 3))
+#define RF_2A4M1_SHA256_SIG1(x) (rf_2a4m1_ror32((x), 17) ^ rf_2a4m1_ror32((x), 19) ^ ((x) >> 10))
+#define RF_2A4M1_SHA256_STEP(a, b, cc, d, e, f, g, h, kv, wv) do { \
+	uint32_t _t1 = (h) + RF_2A4M1_SHA256_S1(e) + RF_2A4M1_SHA256_CH(e, f, g) + (kv) + (wv); \
+	uint32_t _t2 = RF_2A4M1_SHA256_S0(a) + RF_2A4M1_SHA256_MAJ(a, b, cc); \
+	(d) += _t1; \
+	(h) = _t1 + _t2; \
+} while (0)
+#define RF_2A4M1_SHA256_EXP(i) \
+	(w[(i)] += RF_2A4M1_SHA256_SIG0(w[((i) + 1) & 15]) + w[((i) + 9) & 15] + \
+	           RF_2A4M1_SHA256_SIG1(w[((i) + 14) & 15]))
+
+	uint32_t w[16];
 	for (int i = 0; i < 16; i++)
 		w[i] = ((uint32_t)p[4 * i] << 24) | ((uint32_t)p[4 * i + 1] << 16) |
 		       ((uint32_t)p[4 * i + 2] << 8) | (uint32_t)p[4 * i + 3];
-	for (int i = 16; i < 64; i++) {
-		uint32_t s0 = rf_2a4m1_ror32(w[i - 15], 7) ^ rf_2a4m1_ror32(w[i - 15], 18) ^ (w[i - 15] >> 3);
-		uint32_t s1 = rf_2a4m1_ror32(w[i - 2], 17) ^ rf_2a4m1_ror32(w[i - 2], 19) ^ (w[i - 2] >> 10);
-		w[i] = w[i - 16] + s0 + w[i - 7] + s1;
-	}
+
 	uint32_t a = c->h[0], b = c->h[1], cc = c->h[2], d = c->h[3];
 	uint32_t e = c->h[4], f = c->h[5], g = c->h[6], h = c->h[7];
-	for (int i = 0; i < 64; i++) {
-		uint32_t S1 = rf_2a4m1_ror32(e, 6) ^ rf_2a4m1_ror32(e, 11) ^ rf_2a4m1_ror32(e, 25);
-		uint32_t ch = (e & f) ^ (~e & g);
-		uint32_t t1 = h + S1 + ch + RF_2A4M1_K256[i] + w[i];
-		uint32_t S0 = rf_2a4m1_ror32(a, 2) ^ rf_2a4m1_ror32(a, 13) ^ rf_2a4m1_ror32(a, 22);
-		uint32_t maj = (a & b) ^ (a & cc) ^ (b & cc);
-		uint32_t t2 = S0 + maj;
-		h = g; g = f; f = e; e = d + t1; d = cc; cc = b; b = a; a = t1 + t2;
+
+	RF_2A4M1_SHA256_STEP(a, b, cc, d, e, f, g, h, RF_2A4M1_K256[0],  w[0]);
+	RF_2A4M1_SHA256_STEP(h, a, b, cc, d, e, f, g, RF_2A4M1_K256[1],  w[1]);
+	RF_2A4M1_SHA256_STEP(g, h, a, b, cc, d, e, f, RF_2A4M1_K256[2],  w[2]);
+	RF_2A4M1_SHA256_STEP(f, g, h, a, b, cc, d, e, RF_2A4M1_K256[3],  w[3]);
+	RF_2A4M1_SHA256_STEP(e, f, g, h, a, b, cc, d, RF_2A4M1_K256[4],  w[4]);
+	RF_2A4M1_SHA256_STEP(d, e, f, g, h, a, b, cc, RF_2A4M1_K256[5],  w[5]);
+	RF_2A4M1_SHA256_STEP(cc, d, e, f, g, h, a, b, RF_2A4M1_K256[6],  w[6]);
+	RF_2A4M1_SHA256_STEP(b, cc, d, e, f, g, h, a, RF_2A4M1_K256[7],  w[7]);
+	RF_2A4M1_SHA256_STEP(a, b, cc, d, e, f, g, h, RF_2A4M1_K256[8],  w[8]);
+	RF_2A4M1_SHA256_STEP(h, a, b, cc, d, e, f, g, RF_2A4M1_K256[9],  w[9]);
+	RF_2A4M1_SHA256_STEP(g, h, a, b, cc, d, e, f, RF_2A4M1_K256[10], w[10]);
+	RF_2A4M1_SHA256_STEP(f, g, h, a, b, cc, d, e, RF_2A4M1_K256[11], w[11]);
+	RF_2A4M1_SHA256_STEP(e, f, g, h, a, b, cc, d, RF_2A4M1_K256[12], w[12]);
+	RF_2A4M1_SHA256_STEP(d, e, f, g, h, a, b, cc, RF_2A4M1_K256[13], w[13]);
+	RF_2A4M1_SHA256_STEP(cc, d, e, f, g, h, a, b, RF_2A4M1_K256[14], w[14]);
+	RF_2A4M1_SHA256_STEP(b, cc, d, e, f, g, h, a, RF_2A4M1_K256[15], w[15]);
+
+	for (int t = 16; t < 64; t += 16) {
+		RF_2A4M1_SHA256_STEP(a, b, cc, d, e, f, g, h, RF_2A4M1_K256[t + 0],  RF_2A4M1_SHA256_EXP(0));
+		RF_2A4M1_SHA256_STEP(h, a, b, cc, d, e, f, g, RF_2A4M1_K256[t + 1],  RF_2A4M1_SHA256_EXP(1));
+		RF_2A4M1_SHA256_STEP(g, h, a, b, cc, d, e, f, RF_2A4M1_K256[t + 2],  RF_2A4M1_SHA256_EXP(2));
+		RF_2A4M1_SHA256_STEP(f, g, h, a, b, cc, d, e, RF_2A4M1_K256[t + 3],  RF_2A4M1_SHA256_EXP(3));
+		RF_2A4M1_SHA256_STEP(e, f, g, h, a, b, cc, d, RF_2A4M1_K256[t + 4],  RF_2A4M1_SHA256_EXP(4));
+		RF_2A4M1_SHA256_STEP(d, e, f, g, h, a, b, cc, RF_2A4M1_K256[t + 5],  RF_2A4M1_SHA256_EXP(5));
+		RF_2A4M1_SHA256_STEP(cc, d, e, f, g, h, a, b, RF_2A4M1_K256[t + 6],  RF_2A4M1_SHA256_EXP(6));
+		RF_2A4M1_SHA256_STEP(b, cc, d, e, f, g, h, a, RF_2A4M1_K256[t + 7],  RF_2A4M1_SHA256_EXP(7));
+		RF_2A4M1_SHA256_STEP(a, b, cc, d, e, f, g, h, RF_2A4M1_K256[t + 8],  RF_2A4M1_SHA256_EXP(8));
+		RF_2A4M1_SHA256_STEP(h, a, b, cc, d, e, f, g, RF_2A4M1_K256[t + 9],  RF_2A4M1_SHA256_EXP(9));
+		RF_2A4M1_SHA256_STEP(g, h, a, b, cc, d, e, f, RF_2A4M1_K256[t + 10], RF_2A4M1_SHA256_EXP(10));
+		RF_2A4M1_SHA256_STEP(f, g, h, a, b, cc, d, e, RF_2A4M1_K256[t + 11], RF_2A4M1_SHA256_EXP(11));
+		RF_2A4M1_SHA256_STEP(e, f, g, h, a, b, cc, d, RF_2A4M1_K256[t + 12], RF_2A4M1_SHA256_EXP(12));
+		RF_2A4M1_SHA256_STEP(d, e, f, g, h, a, b, cc, RF_2A4M1_K256[t + 13], RF_2A4M1_SHA256_EXP(13));
+		RF_2A4M1_SHA256_STEP(cc, d, e, f, g, h, a, b, RF_2A4M1_K256[t + 14], RF_2A4M1_SHA256_EXP(14));
+		RF_2A4M1_SHA256_STEP(b, cc, d, e, f, g, h, a, RF_2A4M1_K256[t + 15], RF_2A4M1_SHA256_EXP(15));
 	}
+
 	c->h[0] += a; c->h[1] += b; c->h[2] += cc; c->h[3] += d;
 	c->h[4] += e; c->h[5] += f; c->h[6] += g; c->h[7] += h;
+	rf_2a4m1_crypto_wipe(w, sizeof w);
+#undef RF_2A4M1_SHA256_EXP
+#undef RF_2A4M1_SHA256_STEP
+#undef RF_2A4M1_SHA256_SIG1
+#undef RF_2A4M1_SHA256_SIG0
+#undef RF_2A4M1_SHA256_MAJ
+#undef RF_2A4M1_SHA256_CH
+#undef RF_2A4M1_SHA256_S1
+#undef RF_2A4M1_SHA256_S0
 }
 
 static void rf_2a4m1_sha256_sw_init(struct rf_2a4m1_sha256_ctx *c)
@@ -4822,7 +4951,7 @@ static void rf_2a4m1_real_data_crypt(uint8_t *buf, size_t len, const uint8_t *tk
                             const rf_2a4m1_mac_addr *src, uint64_t pn)
 {
 	struct rf_2a4m1_aes128_ctx c;
-	uint8_t ctr[16], ks[16], dk[16];
+	uint8_t ctr4[64], ks4[64], dk[16];
 	/* DOMAIN SEPARATION -- do not remove. The Temporal Key ALSO keys the PMF management path's
 	 * CCMP (connect.c protected-Action and protected-Deauth), whose confidentiality layer is
 	 * likewise AES-CTR under the SAME tk with its own counter (mgmt_tx_pn) that starts at 0 and
@@ -4841,19 +4970,46 @@ static void rf_2a4m1_real_data_crypt(uint8_t *buf, size_t len, const uint8_t *tk
 	rf_2a4m1_aes128_init(&c, tk);
 	rf_2a4m1_aes128_encrypt_block(&c, rf_2a4m1_domain, dk);
 	rf_2a4m1_aes128_init(&c, dk);
-	memcpy(ctr, src->a, RF_2A4M1_ETH_ALEN);
-	for (int i = 0; i < 6; i++)
-		ctr[RF_2A4M1_ETH_ALEN + i] = (uint8_t)(pn >> (8 * (5 - i)));
-	for (size_t off = 0; off < len; off += 16) {
-		uint32_t blk = (uint32_t)(off / 16);
-		ctr[12] = (uint8_t)(blk >> 24); ctr[13] = (uint8_t)(blk >> 16);
-		ctr[14] = (uint8_t)(blk >> 8);  ctr[15] = (uint8_t)blk;
-		rf_2a4m1_aes128_encrypt_block(&c, ctr, ks);
-		size_t n = len - off < 16 ? len - off : 16;
-		for (size_t j = 0; j < n; j++)
-			buf[off + j] ^= ks[j];
+	for (size_t k = 0; k < 4; k++) {
+		memcpy(ctr4 + k * 16, src->a, RF_2A4M1_ETH_ALEN);
+		for (int i = 0; i < 6; i++)
+			ctr4[k * 16 + RF_2A4M1_ETH_ALEN + i] = (uint8_t)(pn >> (8 * (5 - i)));
 	}
-	rf_2a4m1_crypto_wipe(ks, sizeof ks);
+	size_t off = 0;
+	uint32_t blk = 0;
+	while (off + 64 <= len) {
+		for (size_t k = 0; k < 4; k++) {
+			uint32_t b = blk + (uint32_t)k;
+			ctr4[k * 16 + 12] = (uint8_t)(b >> 24);
+			ctr4[k * 16 + 13] = (uint8_t)(b >> 16);
+			ctr4[k * 16 + 14] = (uint8_t)(b >> 8);
+			ctr4[k * 16 + 15] = (uint8_t)b;
+		}
+		rf_2a4m1_aes128_encrypt_4blocks(&c, ctr4, ks4);
+		for (size_t j = 0; j < 64; j++)
+			buf[off + j] ^= ks4[j];
+		off += 64;
+		blk += 4;
+	}
+	if (off < len) {
+		size_t rem = len - off;
+		size_t nblks = (rem + 15) / 16;
+		for (size_t k = 0; k < nblks && k < 4; k++) {
+			uint32_t b = blk + (uint32_t)k;
+			ctr4[k * 16 + 12] = (uint8_t)(b >> 24);
+			ctr4[k * 16 + 13] = (uint8_t)(b >> 16);
+			ctr4[k * 16 + 14] = (uint8_t)(b >> 8);
+			ctr4[k * 16 + 15] = (uint8_t)b;
+		}
+		if (nblks == 1)
+			rf_2a4m1_aes128_encrypt_block(&c, ctr4, ks4);
+		else
+			rf_2a4m1_aes128_encrypt_4blocks(&c, ctr4, ks4);
+		for (size_t j = 0; j < rem; j++)
+			buf[off + j] ^= ks4[j];
+	}
+	rf_2a4m1_crypto_wipe(ctr4, sizeof ctr4);
+	rf_2a4m1_crypto_wipe(ks4, sizeof ks4);
 	rf_2a4m1_crypto_wipe(dk, sizeof dk);
 	rf_2a4m1_crypto_wipe(&c, sizeof c);
 }
@@ -4876,6 +5032,7 @@ static void rf_2a4m1_real_mic(uint8_t out[RF_2A4M1_SME_MIC_LEN], const uint8_t *
 	uint8_t full[RF_2A4M1_SHA1_DIGEST_LEN];
 	rf_2a4m1_hmac_sha1(kck, RF_2A4M1_SME_KCK_LEN, frame, len, full);   /* HMAC-SHA1-128: first 16 octets */
 	memcpy(out, full, RF_2A4M1_SME_MIC_LEN);
+	rf_2a4m1_crypto_wipe(full, sizeof full);
 }
 
 static size_t rf_2a4m1_real_key_wrap(uint8_t *out, size_t out_cap, const uint8_t *kek,
