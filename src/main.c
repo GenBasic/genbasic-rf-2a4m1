@@ -281,6 +281,7 @@ static void rf_2a4m1_disconnect(struct usb_interface *intf)
 
 	dev->state = RF_2A4M1_STATE_REMOVING;
 	rf_2a4m1_wifi_ack_flush(dev);
+	rf_2a4m1_tx_amsdu_flush(dev, true);
 	rf_2a4m1_ap_probe_done(dev, false);
 	rf_2a4m1_debugfs_remove(dev);
 	rf_2a4m1_usb_stop_hardware(dev);
@@ -311,7 +312,12 @@ static int rf_2a4m1_suspend(struct usb_interface *intf, pm_message_t message)
 	dev->suspended = true;
 	if (dev->ndev)
 		netif_device_detach(dev->ndev);
+	spin_lock_bh(&dev->aux_mon_lock);
+	if (dev->aux_mon_ndev)
+		netif_device_detach(dev->aux_mon_ndev);
+	spin_unlock_bh(&dev->aux_mon_lock);
 	rf_2a4m1_wifi_ack_flush(dev);
+	rf_2a4m1_tx_amsdu_flush(dev, true);
 	rf_2a4m1_ap_probe_done(dev, false);
 	rf_2a4m1_usb_quiesce(dev);
 	dev_info(dev->dev, "rf-2a4m1 suspended (event=0x%x)\n", message.event);
@@ -334,6 +340,10 @@ static int rf_2a4m1_resume(struct usb_interface *intf)
 	}
 	if (dev->ndev)
 		netif_device_attach(dev->ndev);
+	spin_lock_bh(&dev->aux_mon_lock);
+	if (dev->aux_mon_ndev)
+		netif_device_attach(dev->aux_mon_ndev);
+	spin_unlock_bh(&dev->aux_mon_lock);
 	dev_info(dev->dev, "rf-2a4m1 resumed\n");
 	return 0;
 }
@@ -378,9 +388,10 @@ static int rf_2a4m1_reset_resume(struct usb_interface *intf)
 	 * during suspend. */
 	if (dev->ndev)
 		rf_2a4m1_usb_set_hw_mac(dev, dev->ndev->dev_addr);
-	rf_2a4m1_apply_rx_filter(dev, dev->ndev && dev->ndev->ieee80211_ptr &&
-				 dev->ndev->ieee80211_ptr->iftype ==
-				 NL80211_IFTYPE_MONITOR);
+	rf_2a4m1_apply_rx_filter(dev, (dev->ndev && dev->ndev->ieee80211_ptr &&
+				       dev->ndev->ieee80211_ptr->iftype ==
+				       NL80211_IFTYPE_MONITOR) ||
+				      READ_ONCE(dev->aux_mon_up));
 	mutex_lock(&dev->txpwr_lock);
 	rf_2a4m1_usb_apply_tx_power_locked(dev);
 	mutex_unlock(&dev->txpwr_lock);
@@ -417,6 +428,10 @@ static int rf_2a4m1_reset_resume(struct usb_interface *intf)
 					      WLAN_REASON_DISASSOC_DUE_TO_INACTIVITY,
 					      NULL, 0, true, GFP_KERNEL);
 	}
+	spin_lock_bh(&dev->aux_mon_lock);
+	if (dev->aux_mon_ndev)
+		netif_device_attach(dev->aux_mon_ndev);
+	spin_unlock_bh(&dev->aux_mon_lock);
 	dev_info(dev->dev, "rf-2a4m1 reset_resume complete (ch=%d)\n", ch);
 	return 0;
 }

@@ -711,6 +711,27 @@ struct rf_2a4m1_dev {
 	u8			qos_map_lut[64];
 	bool			qos_map_valid;
 	spinlock_t		qos_map_lock;
+	/* Core-backed STA QoS-Data TX A-MSDU micro-coalescer */
+#define RF_2A4M1_TX_AMSDU_MAX		1880
+#define RF_2A4M1_TX_AMSDU_MSDU_CAP	768
+	spinlock_t		tx_amsdu_lock;
+	struct rf_2a4m1_amsdu_builder tx_amsdu_b;
+	u8			tx_amsdu_buf[RF_2A4M1_TX_AMSDU_MAX];
+	u8			tx_amsdu_snap[RF_2A4M1_TX_AMSDU_MSDU_CAP + 8];
+	u8			tx_amsdu_first_eth[RF_2A4M1_TX_AMSDU_MSDU_CAP];
+	u16			tx_amsdu_first_len;
+	u8			tx_amsdu_up;
+	bool			tx_amsdu_active;
+	struct delayed_work	tx_amsdu_work;
+	atomic_t		tx_amsdu_mpdus;
+	atomic_t		tx_amsdu_subframes;
+	/* Core-backed concurrent multi-VIF (primary + secondary monitor VIF) */
+	struct rf_2a4m1_multivif_sched mvif;
+	int			mvif_primary_id;
+	int			mvif_mon_id;
+	spinlock_t		aux_mon_lock;
+	struct net_device	*aux_mon_ndev;
+	bool			aux_mon_up;
 	struct rf_2a4m1_channel_survey_table survey;
 	spinlock_t		survey_lock;
 	u32			cal_tick_div;
@@ -1144,6 +1165,18 @@ static inline struct rf_2a4m1_dev *rf_2a4m1_from_ndev(struct net_device *ndev)
 	return *(struct rf_2a4m1_dev **)netdev_priv(ndev);
 }
 
+/* Secondary virtual interface netdev private data; dev stays at offset 0 so
+ * rf_2a4m1_from_ndev() works uniformly on primary and auxiliary netdevs. */
+struct rf_2a4m1_aux_priv {
+	struct rf_2a4m1_dev	*dev;
+	struct wireless_dev	wdev;
+};
+
+static inline struct rf_2a4m1_aux_priv *rf_2a4m1_aux_from_ndev(struct net_device *ndev)
+{
+	return netdev_priv(ndev);
+}
+
 static inline void rf_2a4m1_set_wiphy_dev(struct wiphy *wiphy,
 					  struct rf_2a4m1_dev *dev)
 {
@@ -1398,5 +1431,7 @@ void rf_2a4m1_scan_rx_bss(struct rf_2a4m1_dev *dev, const u8 *frame, u16 len,
 			  s8 rssi);
 void rf_2a4m1_mesh_preq_work(struct work_struct *work);
 void rf_2a4m1_tdls_clear_all(struct rf_2a4m1_dev *dev);
+void rf_2a4m1_tx_amsdu_flush(struct rf_2a4m1_dev *dev, bool drop);
+int rf_2a4m1_usb_send_wow_config(struct rf_2a4m1_dev *dev, const u8 *buf, u32 len);
 
 #endif /* RF_2A4M1_H */

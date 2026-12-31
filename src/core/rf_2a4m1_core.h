@@ -311,6 +311,9 @@ void rf_2a4m1_plat_crit_exit(void);
 #define MT_TXWI_OFF_LEN      6
 #define MT_TXWI_OFF_RATE     2
 #define MT_TXWI_OFF_WCID     5
+#define RF_2A4M1_MULTIVIF_DEFAULT_DWELL_MS   50u
+#define RF_2A4M1_MULTIVIF_MAX_VIFS           4u
+#define MULTIVIF_TBTT_GUARD_MS      10u
 #define RF_2A4M1_P256_COORD_LEN  32
 #define RF_2A4M1_P256_POINT_LEN  64
 #define RF_2A4M1_P256_SCALAR_LEN 32
@@ -639,6 +642,9 @@ struct rf_2a4m1_mesh_preq_target;
 struct rf_2a4m1_mesh_rann;
 struct rf_2a4m1_mgmt_hdr;
 struct rf_2a4m1_mpdu;
+struct rf_2a4m1_multivif_sched;
+struct rf_2a4m1_multivif_slot;
+struct rf_2a4m1_multivif_switch_evt;
 struct rf_2a4m1_pmf_igtk;
 struct rf_2a4m1_pmf_oci;
 struct rf_2a4m1_pmf_rsne_info;
@@ -1479,6 +1485,43 @@ struct rf_2a4m1_channel_survey {
 struct rf_2a4m1_channel_survey_table {
 	uint32_t count;
 	struct rf_2a4m1_channel_survey ch[RF_2A4M1_SURVEY_MAX_CHANNELS];
+};
+enum rf_2a4m1_multivif_type {
+	RF_2A4M1_VIF_TYPE_STA     = 0,
+	RF_2A4M1_VIF_TYPE_AP      = 1,
+	RF_2A4M1_VIF_TYPE_P2P_GO  = 2,
+	RF_2A4M1_VIF_TYPE_P2P_CLI = 3,
+	RF_2A4M1_VIF_TYPE_IBSS    = 4,
+	RF_2A4M1_VIF_TYPE_MONITOR = 5,
+};
+struct rf_2a4m1_multivif_slot {
+	uint8_t  in_use;
+	uint8_t  active;            
+	uint8_t  type;              
+	rf_2a4m1_mac_addr mac;
+	uint8_t  channel;
+	uint8_t  bw_mhz;            
+	uint16_t dwell_ms;          
+	uint16_t beacon_int_tu;     
+	uint32_t next_tbtt_ms;      
+	uint32_t total_airtime_ms;  
+};
+struct rf_2a4m1_multivif_switch_evt {
+	uint8_t changed;            
+	uint8_t from_channel;
+	uint8_t to_channel;
+	uint8_t to_bw_mhz;
+	uint8_t pause_vif_mask;     
+	uint8_t resume_vif_mask;    
+};
+struct rf_2a4m1_multivif_sched {
+	struct rf_2a4m1_multivif_slot vifs[RF_2A4M1_MULTIVIF_MAX_VIFS];
+	uint8_t  cur_channel;
+	uint8_t  cur_bw_mhz;
+	uint8_t  cur_vif_idx;
+	uint32_t slice_start_ms;
+	uint32_t last_tick_ms;
+	uint32_t switch_count;
 };
 struct rf_2a4m1_wds_hdr {
 	uint16_t fc;
@@ -2578,6 +2621,9 @@ void rf_2a4m1_airtime_sched_init(struct rf_2a4m1_airtime_sched *sched, uint32_t 
 rf_2a4m1_s8021x_status rf_2a4m1_airtime_sta_add(struct rf_2a4m1_airtime_sched *sched, uint8_t sta_id, uint16_t weight);
 rf_2a4m1_s8021x_status rf_2a4m1_airtime_sta_del(struct rf_2a4m1_airtime_sched *sched, uint8_t sta_id);
 rf_2a4m1_s8021x_status rf_2a4m1_airtime_sta_set_weight(struct rf_2a4m1_airtime_sched *sched, uint8_t sta_id, uint16_t weight);
+bool rf_2a4m1_amsdu_build_add(struct rf_2a4m1_amsdu_builder *b, const rf_2a4m1_mac_addr *da, const rf_2a4m1_mac_addr *sa,
+                     const uint8_t *msdu, uint16_t msdu_len);
+void rf_2a4m1_amsdu_build_init(struct rf_2a4m1_amsdu_builder *b, uint8_t *buf, size_t cap, size_t max_len);
 bool rf_2a4m1_amsdu_read_next(struct rf_2a4m1_amsdu_reader *r, rf_2a4m1_mac_addr *da, rf_2a4m1_mac_addr *sa,
                      const uint8_t **msdu, uint16_t *msdu_len);
 bool rf_2a4m1_ap_arp_m2u_needed(uint16_t ethertype, const uint8_t *da);
@@ -3016,6 +3062,15 @@ int rf_2a4m1_mt7601u_usb_tx_wrap(uint8_t *out, uint16_t out_cap,
                         const uint8_t *txwi, uint16_t txwi_len,
                         const uint8_t *payload, uint16_t payload_len,
                         uint8_t qsel, bool wiv, uint16_t *out_len);
+uint8_t rf_2a4m1_multivif_active_mask(const struct rf_2a4m1_multivif_sched *s);
+int rf_2a4m1_multivif_add(struct rf_2a4m1_multivif_sched *s, enum rf_2a4m1_multivif_type type,
+		 const rf_2a4m1_mac_addr *mac, uint8_t channel, uint8_t bw_mhz,
+		 uint16_t dwell_ms);
+rf_2a4m1_s8021x_status rf_2a4m1_multivif_del(struct rf_2a4m1_multivif_sched *s, uint8_t vif_id);
+void rf_2a4m1_multivif_init(struct rf_2a4m1_multivif_sched *s);
+rf_2a4m1_s8021x_status rf_2a4m1_multivif_set_active(struct rf_2a4m1_multivif_sched *s, uint8_t vif_id, bool active);
+rf_2a4m1_s8021x_status rf_2a4m1_multivif_set_channel(struct rf_2a4m1_multivif_sched *s, uint8_t vif_id,
+				   uint8_t channel, uint8_t bw_mhz);
 bool rf_2a4m1_owe_derive(const uint8_t priv[RF_2A4M1_P256_SCALAR_LEN],
                 const uint8_t own_pub[RF_2A4M1_P256_POINT_LEN], const uint8_t peer_pub[RF_2A4M1_P256_POINT_LEN],
                 bool own_is_client, uint8_t pmk[RF_2A4M1_SHA256_DIGEST_LEN], uint8_t pmkid[16]);

@@ -34,6 +34,7 @@ static bool rf_2a4m1_ssid_matches(const struct rf_2a4m1_ibss_state *st, const ui
 static int rf_2a4m1_txpwr_5g_subband(uint8_t ch);
 static struct rf_2a4m1_channel_survey *rf_2a4m1_survey_find_or_alloc(struct rf_2a4m1_channel_survey_table *t,
                                                    uint16_t freq_mhz);
+static uint8_t rf_2a4m1_mask_for_channel(const struct rf_2a4m1_multivif_sched *s, uint8_t ch);
 static void rf_2a4m1_ft_name_sha256(const uint8_t *msg, size_t len, uint8_t out[RF_2A4M1_FT_KEY_NAME_LEN]);
 static void rf_2a4m1_upsert_peer(struct rf_2a4m1_ibss_state *st, const rf_2a4m1_mac_addr *peer_mac,
 			int8_t rssi_dbm, uint32_t now_ms);
@@ -817,6 +818,92 @@ uint8_t rf_2a4m1_ibss_prune_peers(struct rf_2a4m1_ibss_state *st, uint32_t now_m
 			alive++;
 	}
 	return alive;
+}
+
+static uint8_t rf_2a4m1_mask_for_channel(const struct rf_2a4m1_multivif_sched *s, uint8_t ch)
+{
+	uint8_t mask = 0u;
+
+	for (uint8_t i = 0; i < RF_2A4M1_MULTIVIF_MAX_VIFS; i++) {
+		if (s->vifs[i].in_use && s->vifs[i].active && s->vifs[i].channel == ch)
+			mask |= (uint8_t)(1u << i);
+	}
+	return mask;
+}
+
+void rf_2a4m1_multivif_init(struct rf_2a4m1_multivif_sched *s)
+{
+	if (!s)
+		return;
+	rf_2a4m1_zero_mem(s, sizeof(*s));
+}
+
+int rf_2a4m1_multivif_add(struct rf_2a4m1_multivif_sched *s, enum rf_2a4m1_multivif_type type,
+		 const rf_2a4m1_mac_addr *mac, uint8_t channel, uint8_t bw_mhz,
+		 uint16_t dwell_ms)
+{
+	if (!s || !mac || channel == 0u)
+		return -1;
+	for (uint8_t i = 0; i < RF_2A4M1_MULTIVIF_MAX_VIFS; i++) {
+		if (!s->vifs[i].in_use) {
+			struct rf_2a4m1_multivif_slot *v = &s->vifs[i];
+
+			rf_2a4m1_zero_mem(v, sizeof(*v));
+			v->in_use = 1u;
+			v->active = 1u;
+			v->type = (uint8_t)type;
+			v->mac = *mac;
+			v->channel = channel;
+			v->bw_mhz = bw_mhz ? bw_mhz : 20u;
+			v->dwell_ms = dwell_ms ? dwell_ms : RF_2A4M1_MULTIVIF_DEFAULT_DWELL_MS;
+			if (s->cur_channel == 0u) {
+				s->cur_channel = channel;
+				s->cur_bw_mhz = v->bw_mhz;
+				s->cur_vif_idx = i;
+			}
+			return (int)i;
+		}
+	}
+	return -1;
+}
+
+rf_2a4m1_s8021x_status rf_2a4m1_multivif_del(struct rf_2a4m1_multivif_sched *s, uint8_t vif_id)
+{
+	if (!s || vif_id >= RF_2A4M1_MULTIVIF_MAX_VIFS)
+		return RF_2A4M1_S8021X_ERR_INVAL;
+	if (!s->vifs[vif_id].in_use)
+		return RF_2A4M1_S8021X_ERR_NOTFOUND;
+	rf_2a4m1_zero_mem(&s->vifs[vif_id], sizeof(s->vifs[vif_id]));
+	return RF_2A4M1_S8021X_OK;
+}
+
+rf_2a4m1_s8021x_status rf_2a4m1_multivif_set_channel(struct rf_2a4m1_multivif_sched *s, uint8_t vif_id,
+				   uint8_t channel, uint8_t bw_mhz)
+{
+	if (!s || vif_id >= RF_2A4M1_MULTIVIF_MAX_VIFS || channel == 0u)
+		return RF_2A4M1_S8021X_ERR_INVAL;
+	if (!s->vifs[vif_id].in_use)
+		return RF_2A4M1_S8021X_ERR_NOTFOUND;
+	s->vifs[vif_id].channel = channel;
+	s->vifs[vif_id].bw_mhz = bw_mhz ? bw_mhz : 20u;
+	return RF_2A4M1_S8021X_OK;
+}
+
+rf_2a4m1_s8021x_status rf_2a4m1_multivif_set_active(struct rf_2a4m1_multivif_sched *s, uint8_t vif_id, bool active)
+{
+	if (!s || vif_id >= RF_2A4M1_MULTIVIF_MAX_VIFS)
+		return RF_2A4M1_S8021X_ERR_INVAL;
+	if (!s->vifs[vif_id].in_use)
+		return RF_2A4M1_S8021X_ERR_NOTFOUND;
+	s->vifs[vif_id].active = active ? 1u : 0u;
+	return RF_2A4M1_S8021X_OK;
+}
+
+uint8_t rf_2a4m1_multivif_active_mask(const struct rf_2a4m1_multivif_sched *s)
+{
+	if (!s || s->cur_channel == 0u)
+		return 0u;
+	return rf_2a4m1_mask_for_channel(s, s->cur_channel);
 }
 
 void rf_2a4m1_pno_init(struct rf_2a4m1_pno_ctx *p)

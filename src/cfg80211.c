@@ -207,6 +207,7 @@ static int rf_2a4m1_ndo_stop(struct net_device *ndev)
 	rf_2a4m1_ibss_stop(dev);
 	rf_2a4m1_mesh_stop(dev);
 	rf_2a4m1_tdls_clear_all(dev);
+	rf_2a4m1_tx_amsdu_flush(dev, true);
 	spin_lock_bh(&dev->qos_map_lock);
 	WRITE_ONCE(dev->qos_map_valid, false);
 	spin_unlock_bh(&dev->qos_map_lock);
@@ -507,6 +508,7 @@ void rf_2a4m1_sta_after_rx(struct rf_2a4m1_dev *dev)
 		dev->sta_linked = false;
 		WRITE_ONCE(dev->sta_in_ps, false);
 		dev->hw_key_installed = false;
+		rf_2a4m1_tx_amsdu_flush(dev, true);
 		dev_info(dev->dev, "link lost: subtype=%u reason=%u protected=%u\n",
 			 dev->sme.link_lost_subtype, reason,
 			 dev->sme.link_lost_protected);
@@ -531,6 +533,7 @@ void rf_2a4m1_sta_after_rx(struct rf_2a4m1_dev *dev)
 		/* The chip encrypts at transmit time, and message 4 must still go out under the
 		 * old key: stop the data path and let everything queued leave first. */
 		netif_tx_disable(dev->ndev);
+		rf_2a4m1_tx_amsdu_flush(dev, false);
 		rf_2a4m1_usb_tx_settle(dev);
 		rf_2a4m1_usb_install_hw_keys(dev);
 		rf_2a4m1_tx_resume(dev);
@@ -1987,6 +1990,7 @@ static int rf_2a4m1_cfg_connect(struct wiphy *wiphy, struct net_device *ndev,
 		return ret;
 	}
 	rf_2a4m1_ba_hold_flush(dev);
+	rf_2a4m1_tx_amsdu_flush(dev, true);
 
 	mutex_lock(&dev->sme_lock);
 	dev->sta_linked = false;
@@ -2233,6 +2237,7 @@ static int rf_2a4m1_cfg_disconnect(struct wiphy *wiphy, struct net_device *ndev,
 	memzero_explicit(dev->hw_tk, sizeof(dev->hw_tk));
 	memzero_explicit(dev->hw_gtk, sizeof(dev->hw_gtk));
 	rf_2a4m1_tdls_clear_all(dev);
+	rf_2a4m1_tx_amsdu_flush(dev, true);
 	spin_lock_bh(&dev->qos_map_lock);
 	WRITE_ONCE(dev->qos_map_valid, false);
 	spin_unlock_bh(&dev->qos_map_lock);
@@ -2444,6 +2449,10 @@ static int rf_2a4m1_cfg_change_iface(struct wiphy *wiphy,
 {
 	struct rf_2a4m1_dev *dev = rf_2a4m1_from_ndev(ndev);
 
+	if (ndev == dev->aux_mon_ndev)
+		return (type == NL80211_IFTYPE_MONITOR) ? 0 : -EOPNOTSUPP;
+	if (type == NL80211_IFTYPE_MONITOR && dev->aux_mon_ndev)
+		return -EBUSY;
 	if (type != NL80211_IFTYPE_STATION &&
 	    type != NL80211_IFTYPE_AP &&
 	    type != NL80211_IFTYPE_MONITOR &&
@@ -2466,7 +2475,150 @@ static int rf_2a4m1_cfg_change_iface(struct wiphy *wiphy,
 		dev->wdev.use_4addr = false;
 	ndev->type = (type == NL80211_IFTYPE_MONITOR) ?
 		ARPHRD_IEEE80211_RADIOTAP : ARPHRD_ETHER;
-	rf_2a4m1_apply_rx_filter(dev, type == NL80211_IFTYPE_MONITOR);
+	rf_2a4m1_apply_rx_filter(dev, type == NL80211_IFTYPE_MONITOR ||
+				      READ_ONCE(dev->aux_mon_up));
+	return 0;
+}
+
+static int rf_2a4m1_aux_mon_open(struct net_device *ndev)
+{
+	struct rf_2a4m1_dev *dev = rf_2a4m1_from_ndev(ndev);
+	int ret;
+
+	if (!dev || dev->state == RF_2A4M1_STATE_REMOVING)
+		return -ENODEV;
+	ret = rf_2a4m1_usb_rx_ensure(dev);
+	if (ret)
+		return ret;
+	spin_lock_bh(&dev->aux_mon_lock);
+	WRITE_ONCE(dev->aux_mon_up, true);
+	if (dev->mvif_mon_id >= 0)
+		rf_2a4m1_multivif_set_active(&dev->mvif, (u8)dev->mvif_mon_id, true);
+	spin_unlock_bh(&dev->aux_mon_lock);
+	rf_2a4m1_apply_rx_filter(dev, true);
+	netif_carrier_on(ndev);
+	netif_start_queue(ndev);
+	return 0;
+}
+
+static int rf_2a4m1_aux_mon_stop(struct net_device *ndev)
+{
+	struct rf_2a4m1_dev *dev = rf_2a4m1_from_ndev(ndev);
+
+	netif_stop_queue(ndev);
+	netif_carrier_off(ndev);
+	if (!dev)
+		return 0;
+	spin_lock_bh(&dev->aux_mon_lock);
+	WRITE_ONCE(dev->aux_mon_up, false);
+	if (dev->mvif_mon_id >= 0)
+		rf_2a4m1_multivif_set_active(&dev->mvif, (u8)dev->mvif_mon_id, false);
+	spin_unlock_bh(&dev->aux_mon_lock);
+	rf_2a4m1_apply_rx_filter(dev, dev->wdev.iftype == NL80211_IFTYPE_MONITOR);
+	return 0;
+}
+
+static netdev_tx_t rf_2a4m1_aux_mon_xmit(struct sk_buff *skb,
+					 struct net_device *ndev)
+{
+	struct rf_2a4m1_dev *dev = rf_2a4m1_from_ndev(ndev);
+
+	if (dev && dev->hw_inited && !dev->suspended &&
+	    dev->state != RF_2A4M1_STATE_REMOVING &&
+	    rf_2a4m1_usb_monitor_tx(dev, skb->data, skb->len) == 0) {
+		ndev->stats.tx_packets++;
+		ndev->stats.tx_bytes += skb->len;
+	} else {
+		ndev->stats.tx_dropped++;
+	}
+	dev_kfree_skb(skb);
+	return NETDEV_TX_OK;
+}
+
+static const struct net_device_ops rf_2a4m1_aux_mon_netdev_ops = {
+	.ndo_open	= rf_2a4m1_aux_mon_open,
+	.ndo_stop	= rf_2a4m1_aux_mon_stop,
+	.ndo_start_xmit	= rf_2a4m1_aux_mon_xmit,
+};
+
+static struct wireless_dev *rf_2a4m1_cfg_add_iface(struct wiphy *wiphy,
+						   const char *name,
+						   unsigned char name_assign_type,
+						   enum nl80211_iftype type,
+						   struct vif_params *params)
+{
+	struct rf_2a4m1_dev *dev = rf_2a4m1_from_wiphy(wiphy);
+	struct rf_2a4m1_aux_priv *priv;
+	struct net_device *ndev;
+	int ret, vid;
+
+	(void)params;
+	if (!dev || dev->state == RF_2A4M1_STATE_REMOVING)
+		return ERR_PTR(-ENODEV);
+	if (type != NL80211_IFTYPE_MONITOR)
+		return ERR_PTR(-EOPNOTSUPP);
+	if (dev->aux_mon_ndev || dev->wdev.iftype == NL80211_IFTYPE_MONITOR)
+		return ERR_PTR(-EBUSY);
+
+	ndev = alloc_netdev(sizeof(*priv), name, name_assign_type, ether_setup);
+	if (!ndev)
+		return ERR_PTR(-ENOMEM);
+
+	priv = rf_2a4m1_aux_from_ndev(ndev);
+	priv->dev = dev;
+	ndev->needs_free_netdev = true;
+	ndev->type = ARPHRD_IEEE80211_RADIOTAP;
+	ndev->netdev_ops = &rf_2a4m1_aux_mon_netdev_ops;
+	SET_NETDEV_DEV(ndev, wiphy_dev(wiphy));
+	eth_hw_addr_set(ndev, dev->macaddr.a);
+
+	priv->wdev.wiphy = wiphy;
+	priv->wdev.netdev = ndev;
+	priv->wdev.iftype = NL80211_IFTYPE_MONITOR;
+	ndev->ieee80211_ptr = &priv->wdev;
+
+	ret = cfg80211_register_netdevice(ndev);
+	if (ret) {
+		free_netdev(ndev);
+		return ERR_PTR(ret);
+	}
+
+	spin_lock_bh(&dev->aux_mon_lock);
+	dev->aux_mon_ndev = ndev;
+	WRITE_ONCE(dev->aux_mon_up, false);
+	vid = rf_2a4m1_multivif_add(&dev->mvif, RF_2A4M1_VIF_TYPE_MONITOR,
+				    &dev->macaddr, dev->cur_channel ? dev->cur_channel : 1,
+				    dev->cur_bw ? dev->cur_bw : 20, 0);
+	dev->mvif_mon_id = vid;
+	if (vid >= 0)
+		rf_2a4m1_multivif_set_active(&dev->mvif, (u8)vid, false);
+	spin_unlock_bh(&dev->aux_mon_lock);
+
+	return &priv->wdev;
+}
+
+static int rf_2a4m1_cfg_del_iface(struct wiphy *wiphy,
+				  struct wireless_dev *wdev)
+{
+	struct rf_2a4m1_dev *dev = rf_2a4m1_from_wiphy(wiphy);
+	struct net_device *ndev;
+
+	if (!dev || !wdev || !wdev->netdev || wdev->netdev != dev->aux_mon_ndev)
+		return -EINVAL;
+
+	spin_lock_bh(&dev->aux_mon_lock);
+	WRITE_ONCE(dev->aux_mon_up, false);
+	ndev = dev->aux_mon_ndev;
+	dev->aux_mon_ndev = NULL;
+	if (dev->mvif_mon_id >= 0) {
+		rf_2a4m1_multivif_del(&dev->mvif, (u8)dev->mvif_mon_id);
+		dev->mvif_mon_id = -1;
+	}
+	spin_unlock_bh(&dev->aux_mon_lock);
+
+	if (ndev)
+		cfg80211_unregister_netdevice(ndev);
+	rf_2a4m1_apply_rx_filter(dev, dev->wdev.iftype == NL80211_IFTYPE_MONITOR);
 	return 0;
 }
 
@@ -2478,7 +2630,7 @@ static int rf_2a4m1_cfg_set_monitor_channel(struct wiphy *wiphy,
 {
 	struct rf_2a4m1_dev *dev = rf_2a4m1_from_wiphy(wiphy);
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 12, 101)
-	struct net_device *ndev = dev->ndev;
+	struct net_device *ndev = dev->aux_mon_ndev ? dev->aux_mon_ndev : dev->ndev;
 #endif
 	int ch;
 
@@ -2489,6 +2641,10 @@ static int rf_2a4m1_cfg_set_monitor_channel(struct wiphy *wiphy,
 	if (!ndev || !ndev->ieee80211_ptr ||
 	    ndev->ieee80211_ptr->iftype != NL80211_IFTYPE_MONITOR)
 		return -EOPNOTSUPP;
+	if (ndev == dev->aux_mon_ndev &&
+	    (dev->sta_linked || dev->ap_up ||
+	     dev->ibss.state != 0 || dev->mesh_joined))
+		return -EBUSY;
 	if (!dev->hw_inited || !dev->ee.valid)
 		return -ENODEV;
 	ch = ieee80211_frequency_to_channel(chandef->chan->center_freq);
@@ -4761,7 +4917,25 @@ static int rf_2a4m1_cfg_suspend(struct wiphy *wiphy,
 		}
 	}
 	rf_2a4m1_fw_wow_pat_arm(&dev->wow, trigs);
-	spin_unlock_bh(&dev->wow_lock);
+	{
+		u8 cfg_copy[96];
+		u32 cfg_len = dev->wow_cfg_len;
+
+		if (cfg_len == 48u || cfg_len == 96u)
+			memcpy(cfg_copy, dev->wow_cfg_buf, cfg_len);
+		else
+			cfg_len = 0;
+		spin_unlock_bh(&dev->wow_lock);
+		if (cfg_len) {
+			int wrc = rf_2a4m1_usb_send_wow_config(dev, cfg_copy, cfg_len);
+
+			if (wrc)
+				dev_dbg(dev->dev,
+					"wow: FW_CMD_WOW_CONFIG (%u B) rc=%d\n",
+					cfg_len, wrc);
+			memzero_explicit(cfg_copy, sizeof(cfg_copy));
+		}
+	}
 	memzero_explicit(igtk_buf, sizeof(igtk_buf));
 	memzero_explicit(bigtk_buf, sizeof(bigtk_buf));
 	memzero_explicit(&pmf, sizeof(pmf));
@@ -5755,6 +5929,8 @@ static const struct cfg80211_ops rf_2a4m1_cfg80211_ops = {
 	.del_key		= rf_2a4m1_cfg_del_key,
 	.set_default_key	= rf_2a4m1_cfg_set_default_key,
 	.set_default_mgmt_key	= rf_2a4m1_cfg_set_default_mgmt_key,
+	.add_virtual_intf	= rf_2a4m1_cfg_add_iface,
+	.del_virtual_intf	= rf_2a4m1_cfg_del_iface,
 	.change_virtual_intf	= rf_2a4m1_cfg_change_iface,
 	.start_ap		= rf_2a4m1_cfg_start_ap,
 	.change_beacon		= rf_2a4m1_cfg_change_beacon,
@@ -5879,6 +6055,31 @@ static void rf_2a4m1_reg_notifier(struct wiphy *wiphy,
 			 dev->reg_pwr_dbm[10], dev->reg_pwr_dbm[12]);
 }
 
+static const struct ieee80211_iface_limit rf_2a4m1_iface_limits[] = {
+	{
+		.max = 1,
+		.types = BIT(NL80211_IFTYPE_STATION) |
+			 BIT(NL80211_IFTYPE_AP) |
+			 BIT(NL80211_IFTYPE_ADHOC) |
+			 BIT(NL80211_IFTYPE_MESH_POINT) |
+			 BIT(NL80211_IFTYPE_P2P_CLIENT) |
+			 BIT(NL80211_IFTYPE_P2P_GO),
+	},
+	{
+		.max = 1,
+		.types = BIT(NL80211_IFTYPE_MONITOR),
+	},
+};
+
+static const struct ieee80211_iface_combination rf_2a4m1_iface_comb[] = {
+	{
+		.limits = rf_2a4m1_iface_limits,
+		.n_limits = ARRAY_SIZE(rf_2a4m1_iface_limits),
+		.max_interfaces = 2,
+		.num_different_channels = 1,
+	},
+};
+
 /* ================================================================== */
 /* Registration.                                                      */
 /* ================================================================== */
@@ -5899,6 +6100,8 @@ struct wiphy *rf_2a4m1_wiphy_alloc(struct device *parent)
 				 BIT(NL80211_IFTYPE_MESH_POINT) |
 				 BIT(NL80211_IFTYPE_P2P_CLIENT) |
 				 BIT(NL80211_IFTYPE_P2P_GO);
+	wiphy->iface_combinations = rf_2a4m1_iface_comb;
+	wiphy->n_iface_combinations = ARRAY_SIZE(rf_2a4m1_iface_comb);
 	wiphy->bands[NL80211_BAND_2GHZ] = &rf_2a4m1_band_2ghz;
 	wiphy->cipher_suites = rf_2a4m1_cipher_suites;
 	wiphy->n_cipher_suites = ARRAY_SIZE(rf_2a4m1_cipher_suites);
@@ -6057,6 +6260,12 @@ int rf_2a4m1_cfg80211_register(struct rf_2a4m1_dev *dev)
 		dev_err(dev->dev, "register_netdev failed: %d\n", ret);
 		goto err_free;
 	}
+	spin_lock_bh(&dev->aux_mon_lock);
+	dev->mvif_primary_id = rf_2a4m1_multivif_add(
+		&dev->mvif, RF_2A4M1_VIF_TYPE_STA, &dev->macaddr,
+		dev->cur_channel ? dev->cur_channel : 1,
+		dev->cur_bw ? dev->cur_bw : 20, 0);
+	spin_unlock_bh(&dev->aux_mon_lock);
 	return 0;
 
 err_free:
@@ -6081,6 +6290,7 @@ void rf_2a4m1_cfg80211_unregister(struct rf_2a4m1_dev *dev)
 	rf_2a4m1_ibss_stop(dev);
 	rf_2a4m1_mesh_stop(dev);
 	rf_2a4m1_tdls_clear_all(dev);
+	rf_2a4m1_tx_amsdu_flush(dev, true);
 	spin_lock_bh(&dev->qos_map_lock);
 	WRITE_ONCE(dev->qos_map_valid, false);
 	spin_unlock_bh(&dev->qos_map_lock);
@@ -6104,6 +6314,25 @@ void rf_2a4m1_cfg80211_unregister(struct rf_2a4m1_dev *dev)
 	dev->wow_rekey_valid = false;
 	spin_unlock_bh(&dev->wow_lock);
 	rf_2a4m1_usb_stat_stop(dev);
+	{
+		struct net_device *aux;
+
+		spin_lock_bh(&dev->aux_mon_lock);
+		WRITE_ONCE(dev->aux_mon_up, false);
+		aux = dev->aux_mon_ndev;
+		dev->aux_mon_ndev = NULL;
+		if (dev->mvif_mon_id >= 0) {
+			rf_2a4m1_multivif_del(&dev->mvif, (u8)dev->mvif_mon_id);
+			dev->mvif_mon_id = -1;
+		}
+		if (dev->mvif_primary_id >= 0) {
+			rf_2a4m1_multivif_del(&dev->mvif, (u8)dev->mvif_primary_id);
+			dev->mvif_primary_id = -1;
+		}
+		spin_unlock_bh(&dev->aux_mon_lock);
+		if (aux)
+			unregister_netdev(aux);
+	}
 	if (dev->ndev)
 		unregister_netdev(dev->ndev);
 	if (dev->wiphy)

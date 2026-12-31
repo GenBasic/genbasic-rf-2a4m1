@@ -1069,6 +1069,14 @@ static void rf_2a4m1_ap_ps_retry_fn(struct work_struct *work);
 static void rf_2a4m1_ap_grp_dtim_fn(struct work_struct *work);
 static void rf_2a4m1_ap_txstat_work_fn(struct work_struct *work);
 static void rf_2a4m1_ba_ro_work(struct work_struct *work);
+static void rf_2a4m1_tx_amsdu_work_fn(struct work_struct *work);
+static int rf_2a4m1_usb_hw_data_tx_raw(struct rf_2a4m1_dev *dev, const u8 *eth,
+				       unsigned int eth_len);
+
+static bool rf_2a4m1_tx_amsdu = true;
+module_param_named(tx_amsdu, rf_2a4m1_tx_amsdu, bool, 0644);
+MODULE_PARM_DESC(tx_amsdu,
+		 "Enable STA QoS-Data TX A-MSDU aggregation for small frames (default: 1)");
 
 static void rf_2a4m1_ap_lmac_init_defaults(struct rf_2a4m1_lmac_cfg *lmac)
 {
@@ -1102,6 +1110,12 @@ int rf_2a4m1_usb_probe_setup(struct rf_2a4m1_dev *dev)
 	spin_lock_init(&dev->mesh_path_lock);
 	spin_lock_init(&dev->tdls_lock);
 	spin_lock_init(&dev->qos_map_lock);
+	spin_lock_init(&dev->tx_amsdu_lock);
+	spin_lock_init(&dev->aux_mon_lock);
+	rf_2a4m1_multivif_init(&dev->mvif);
+	dev->mvif_primary_id = -1;
+	dev->mvif_mon_id = -1;
+	INIT_DELAYED_WORK(&dev->tx_amsdu_work, rf_2a4m1_tx_amsdu_work_fn);
 	INIT_DELAYED_WORK(&dev->mesh_bcn_work, rf_2a4m1_mesh_bcn_work);
 	INIT_WORK(&dev->mesh_preq_work, rf_2a4m1_mesh_preq_work);
 	dev->rx_ccmp_scratch = kmalloc(RF_2A4M1_RX_CCMP_SCRATCH_SZ, GFP_KERNEL);
@@ -5887,6 +5901,23 @@ static void rf_2a4m1_a1cmd_log(struct rf_2a4m1_dev *dev, unsigned int id, int rc
 }
 
 static ssize_t rf_2a4m1_a1cmd_write(struct file *filp, const char __user *ubuf,
+				    size_t count, loff_t *ppos);
+
+int rf_2a4m1_usb_send_wow_config(struct rf_2a4m1_dev *dev, const u8 *buf, u32 len)
+{
+	int rc;
+
+	if (!dev || !dev->hw_inited || !buf || (len != 48u && len != 96u))
+		return -EINVAL;
+	mutex_lock(&dev->mcu_lock);
+	dev->mcu_oneshot_ms = 500;
+	rc = __rf_2a4m1_mcu_cmd(dev, 17u /* FW_CMD_WOW_CONFIG */, buf, len, true);
+	dev->mcu_oneshot_ms = 0;
+	mutex_unlock(&dev->mcu_lock);
+	return rc;
+}
+
+static ssize_t rf_2a4m1_a1cmd_write(struct file *filp, const char __user *ubuf,
 				    size_t count, loff_t *ppos)
 {
 	struct rf_2a4m1_dev *dev = filp->private_data;
@@ -6352,7 +6383,7 @@ static ssize_t rf_2a4m1_state_read(struct file *filp, char __user *ubuf,
 		       "ft en=%u r0=%u reassocs=%u tdls=%u\n"
 		       "link bw_mhz=%u ext_below=%u use_4addr=%u qos=%u stealth=%u\n"
 		       "rate_mask ht_mcs=0x%02x legacy=0x%03x ant_tx=0x%x ant_rx=0x%x\n"
-		       "ps enabled=%u timeout=%d in_ps=%u rts=%u\n",
+		       "ps enabled=%u timeout=%d in_ps=%u rts=%u amsdu=%d/%d mvif=0x%x/%u\n",
 		       cqm_rssi, cqm_thold, cqm_hyst, cqm_st,
 		       pno_act, pno_res, pno_scans,
 		       wow_arm, wow_trig, wow_wake, wow_rekey, wow_cfg_len,
@@ -6366,7 +6397,11 @@ static ssize_t rf_2a4m1_state_read(struct file *filp, char __user *ubuf,
 		       dev->tx_mcs_mask, dev->tx_legacy_mask,
 		       dev->tx_ant_mask, dev->rx_ant_mask,
 		       READ_ONCE(dev->ps_enabled), READ_ONCE(dev->ps_timeout),
-		       READ_ONCE(dev->sta_in_ps), dev->rts_threshold);
+		       READ_ONCE(dev->sta_in_ps), dev->rts_threshold,
+		       atomic_read(&dev->tx_amsdu_mpdus),
+		       atomic_read(&dev->tx_amsdu_subframes),
+		       rf_2a4m1_multivif_active_mask(&dev->mvif),
+		       READ_ONCE(dev->aux_mon_up) ? 1u : 0u);
 	ret = simple_read_from_buffer(ubuf, count, ppos, buf, n);
 	kfree(buf);
 	return ret;
@@ -8974,10 +9009,11 @@ static u8 rf_2a4m1_radiotap_rate(u8 phy, u16 mcs)
 }
 
 /* Deliver one parsed frame, management included, as radiotap + 802.11. */
-static void rf_2a4m1_rx_monitor(struct rf_2a4m1_dev *dev, const u8 *rxwi,
-				const struct rf_2a4m1_rxinfo *info, u16 flen)
+static void rf_2a4m1_rx_monitor_ndev(struct rf_2a4m1_dev *dev,
+				     struct net_device *ndev, const u8 *rxwi,
+				     const struct rf_2a4m1_rxinfo *info,
+				     u16 flen)
 {
-	struct net_device *ndev = dev->ndev;
 	struct sk_buff *skb;
 	u8 hdr[24];
 	u16 rate_w, freq, cflags;
@@ -9460,8 +9496,15 @@ static void rf_2a4m1_rx_process_seg(struct rf_2a4m1_dev *dev,
 
 		if (dev->ndev && dev->ndev->ieee80211_ptr &&
 		    dev->ndev->ieee80211_ptr->iftype == NL80211_IFTYPE_MONITOR) {
-			rf_2a4m1_rx_monitor(dev, rxwi, &info, flen);
+			rf_2a4m1_rx_monitor_ndev(dev, dev->ndev, rxwi, &info, flen);
 			return;
+		}
+		if (READ_ONCE(dev->aux_mon_up)) {
+			spin_lock_bh(&dev->aux_mon_lock);
+			if (dev->aux_mon_up && dev->aux_mon_ndev)
+				rf_2a4m1_rx_monitor_ndev(dev, dev->aux_mon_ndev,
+							 rxwi, &info, flen);
+			spin_unlock_bh(&dev->aux_mon_lock);
 		}
 
 		/*
@@ -10507,6 +10550,331 @@ int rf_2a4m1_usb_mesh_data_tx(struct rf_2a4m1_dev *dev, const u8 *eth,
 	return ret;
 }
 
+static int rf_2a4m1_usb_hw_amsdu_tx(struct rf_2a4m1_dev *dev,
+				    const u8 *amsdu, unsigned int amsdu_len,
+				    u8 up)
+{
+	struct rf_2a4m1_mpdu m;
+	struct rf_2a4m1_tx_params tp;
+	unsigned int hdr_len = 26u, o;
+	u16 sc;
+	u8 *frame;
+	int ret;
+
+	if (!dev->hw_inited || !dev->hw_key_installed || !amsdu || !amsdu_len)
+		return -ENODEV;
+	if (hdr_len + amsdu_len + 24 + MT7601U_TXWI_SIZE + 8 > RF_2A4M1_TX_BUF_SZ)
+		return -EMSGSIZE;
+
+	frame = kmalloc(hdr_len + amsdu_len, GFP_ATOMIC);
+	if (!frame)
+		return -ENOMEM;
+
+	/* IEEE 802.11 §9.3.2.2.2 STA->AP ToDS=1 A-MSDU: A1=BSSID, A2=SA, A3=BSSID. */
+	sc = (u16)(dev->data_seq++ << 4);
+	frame[0] = 0x88;				/* QoS-Data */
+	frame[1] = 0x01 | 0x40;				/* toDS + Protected */
+	frame[2] = 0; frame[3] = 0;
+	ether_addr_copy(frame + 4,  dev->hw_peer);	/* A1 = BSSID */
+	ether_addr_copy(frame + 10, dev->macaddr.a);	/* A2 = self  */
+	ether_addr_copy(frame + 16, dev->hw_peer);	/* A3 = BSSID */
+	put_unaligned_le16(sc, frame + 22);
+	put_unaligned_le16((u16)((up & 7u) | IEEE80211_QOS_CTL_A_MSDU_PRESENT),
+			   frame + 24);
+	memcpy(frame + hdr_len, amsdu, amsdu_len);
+	o = hdr_len + amsdu_len;
+
+	memset(&tp, 0, sizeof(tp));
+	tp.wcid     = dev->hw_wcid;
+	tp.key_slot = dev->hw_wcid;
+	{
+		u8 pc = rf_2a4m1_sme_pairwise_cipher(&dev->sme);
+
+		if (pc == RF_2A4M1_PMF_CIPHER_GCMP128 ||
+		    pc == RF_2A4M1_PMF_CIPHER_GCMP256) {
+			size_t cap = o + 24;
+			u8 *enc;
+			size_t elen;
+			u64 pn;
+
+			enc = kmalloc(cap, GFP_ATOMIC);
+			if (!enc) {
+				kfree(frame);
+				return -ENOMEM;
+			}
+			pn = (u64)atomic64_inc_return(&dev->sw_tx_pn);
+			elen = (pc == RF_2A4M1_PMF_CIPHER_GCMP256)
+			       ? rf_2a4m1_gcmp256_encrypt_mpdu(enc, cap, frame, hdr_len,
+							       frame + hdr_len, o - hdr_len,
+							       dev->sme.installed_tk, 0, pn)
+			       : rf_2a4m1_gcmp_encrypt_mpdu(enc, cap, frame, hdr_len,
+							    frame + hdr_len, o - hdr_len,
+							    dev->sme.installed_tk, 0, pn);
+			kfree(frame);
+			if (!elen) {
+				kfree(enc);
+				return -EIO;
+			}
+			frame = enc;
+			o = (unsigned int)elen;
+			tp.key_slot = 0xff;
+		}
+	}
+	tp.ac  = rf_2a4m1_qos_up_to_ac(up);
+	tp.tid = up & 7u;
+	{
+		u8 mcs, mcs_mask;
+		u32 leg_mask;
+
+		spin_lock_bh(&dev->link_lock);
+		mcs = dev->tx_rc.cur_mcs;
+		mcs_mask = dev->tx_mcs_mask;
+		leg_mask = dev->tx_legacy_mask;
+		spin_unlock_bh(&dev->link_lock);
+
+		if (mcs_mask && (rf_2a4m1_tx_rate_adapt || !leg_mask ||
+				 mcs_mask != 0xffu)) {
+			if (!(mcs_mask & BIT(mcs & 7u))) {
+				int hi = fls(mcs_mask) - 1;
+				mcs = (hi >= 0) ? (u8)hi : 0u;
+			}
+			tp.mcs      = mcs;
+			tp.gen      = RF_2A4M1_HAL_GEN_HT;
+			tp.phy_mode = RF_2A4M1_HAL_PHY_HT;
+		} else if (leg_mask) {
+			int bit = fls(leg_mask) - 1;
+
+			tp.gen = RF_2A4M1_HAL_GEN_LEGACY;
+			if (bit >= 4) {
+				tp.phy_mode = RF_2A4M1_HAL_PHY_OFDM;
+				tp.mcs = (u8)(bit - 4);
+			} else {
+				tp.phy_mode = RF_2A4M1_HAL_PHY_CCK;
+				tp.mcs = (u8)bit;
+			}
+		} else {
+			tp.mcs      = 0;
+			tp.gen      = RF_2A4M1_HAL_GEN_HT;
+			tp.phy_mode = RF_2A4M1_HAL_PHY_HT;
+		}
+	}
+	tp.bw_mhz = (dev->cur_bw == 40 && tp.phy_mode == RF_2A4M1_HAL_PHY_HT) ? 40 : 20;
+	tp.n_ss   = 1;
+
+	m.data = frame;
+	m.len  = (u16)o;
+	m.cap  = (u16)o;
+	ret = dev->hal.ops->tx(&dev->hal, &m, &tp);
+	kfree(frame);
+	return ret;
+}
+
+static bool rf_2a4m1_tx_amsdu_add_eth_locked(struct rf_2a4m1_dev *dev,
+					     const u8 *eth,
+					     unsigned int eth_len)
+{
+	rf_2a4m1_mac_addr da, sa;
+	unsigned int plen = eth_len - ETH_HLEN;
+
+	if (eth_len < ETH_HLEN || eth_len > RF_2A4M1_TX_AMSDU_MSDU_CAP)
+		return false;
+	memcpy(da.a, eth, ETH_ALEN);
+	memcpy(sa.a, eth + ETH_ALEN, ETH_ALEN);
+	dev->tx_amsdu_snap[0] = 0xaa;
+	dev->tx_amsdu_snap[1] = 0xaa;
+	dev->tx_amsdu_snap[2] = 0x03;
+	dev->tx_amsdu_snap[3] = 0x00;
+	dev->tx_amsdu_snap[4] = 0x00;
+	dev->tx_amsdu_snap[5] = 0x00;
+	dev->tx_amsdu_snap[6] = eth[12];
+	dev->tx_amsdu_snap[7] = eth[13];
+	if (plen)
+		memcpy(dev->tx_amsdu_snap + 8, eth + ETH_HLEN, plen);
+	return rf_2a4m1_amsdu_build_add(&dev->tx_amsdu_b, &da, &sa,
+					dev->tx_amsdu_snap, (u16)(8u + plen));
+}
+
+void rf_2a4m1_tx_amsdu_flush(struct rf_2a4m1_dev *dev, bool drop)
+{
+	u8 *buf = NULL;
+	unsigned int len = 0;
+	size_t cnt = 0;
+	u8 up = 0;
+
+	if (!dev)
+		return;
+	if (drop)
+		cancel_delayed_work_sync(&dev->tx_amsdu_work);
+
+	spin_lock_bh(&dev->tx_amsdu_lock);
+	if (dev->tx_amsdu_active) {
+		cnt = dev->tx_amsdu_b.count;
+		up = dev->tx_amsdu_up;
+		if (!drop) {
+			if (cnt <= 1) {
+				len = dev->tx_amsdu_first_len;
+				buf = kmemdup(dev->tx_amsdu_first_eth, len, GFP_ATOMIC);
+			} else {
+				len = (unsigned int)dev->tx_amsdu_b.pos;
+				buf = kmemdup(dev->tx_amsdu_buf, len, GFP_ATOMIC);
+			}
+		}
+		dev->tx_amsdu_active = false;
+		dev->tx_amsdu_first_len = 0;
+		dev->tx_amsdu_b.count = 0;
+		dev->tx_amsdu_b.pos = 0;
+	}
+	spin_unlock_bh(&dev->tx_amsdu_lock);
+
+	if (buf && len) {
+		if (cnt <= 1) {
+			(void)rf_2a4m1_usb_hw_data_tx_raw(dev, buf, len);
+		} else {
+			if (!rf_2a4m1_usb_hw_amsdu_tx(dev, buf, len, up)) {
+				atomic_inc(&dev->tx_amsdu_mpdus);
+				atomic_add((int)cnt, &dev->tx_amsdu_subframes);
+			}
+		}
+	}
+	kfree(buf);
+}
+
+static void rf_2a4m1_tx_amsdu_work_fn(struct work_struct *work)
+{
+	struct rf_2a4m1_dev *dev = container_of(work, struct rf_2a4m1_dev,
+						tx_amsdu_work.work);
+
+	rf_2a4m1_tx_amsdu_flush(dev, false);
+}
+
+static bool rf_2a4m1_tx_is_tdls_peer(struct rf_2a4m1_dev *dev, const u8 *da)
+{
+	bool found = false;
+	int ti;
+
+	spin_lock_bh(&dev->tdls_lock);
+	for (ti = 0; ti < RF_2A4M1_TDLS_MAX_PEERS; ti++) {
+		if (dev->tdls_peers[ti].used && dev->tdls_peers[ti].enabled &&
+		    ether_addr_equal(dev->tdls_peers[ti].mac, da)) {
+			found = true;
+			break;
+		}
+	}
+	spin_unlock_bh(&dev->tdls_lock);
+	return found;
+}
+
+int rf_2a4m1_usb_hw_data_tx(struct rf_2a4m1_dev *dev, const u8 *eth,
+			    unsigned int eth_len)
+{
+	u16 ethertype;
+	u8 up, pc;
+	bool eligible;
+
+	if (!dev->hw_inited || !dev->hw_key_installed)
+		return -ENODEV;
+	if (eth_len < ETH_HLEN)
+		return -EINVAL;
+	ethertype = ((u16)eth[12] << 8) | eth[13];
+	pc = rf_2a4m1_sme_pairwise_cipher(&dev->sme);
+	eligible = rf_2a4m1_tx_amsdu && dev->sme.qos_enabled &&
+		   !dev->wdev.use_4addr &&
+		   eth_len <= RF_2A4M1_TX_AMSDU_MSDU_CAP &&
+		   ethertype >= ETH_P_802_3_MIN &&
+		   (pc == RF_2A4M1_PMF_CIPHER_CCMP128 ||
+		    pc == RF_2A4M1_PMF_CIPHER_GCMP128 ||
+		    pc == RF_2A4M1_PMF_CIPHER_GCMP256) &&
+		   !is_multicast_ether_addr(eth) &&
+		   ethertype != ETH_P_PAE && ethertype != 0x890d &&
+		   !rf_2a4m1_tx_is_tdls_peer(dev, eth);
+	if (!eligible) {
+		if (READ_ONCE(dev->tx_amsdu_active))
+			rf_2a4m1_tx_amsdu_flush(dev, false);
+		return rf_2a4m1_usb_hw_data_tx_raw(dev, eth, eth_len);
+	}
+
+	WRITE_ONCE(dev->sta_last_act_jiffies, jiffies);
+	if (READ_ONCE(dev->sta_in_ps))
+		WRITE_ONCE(dev->sta_in_ps, false);
+	up = rf_2a4m1_eth_to_up(dev, eth, eth_len);
+
+	for (;;) {
+		u8 *flush_buf = NULL;
+		unsigned int flush_len = 0;
+		size_t flush_cnt = 0;
+		u8 flush_up = 0;
+		bool queued = false;
+		bool arm_timer = false;
+
+		spin_lock_bh(&dev->tx_amsdu_lock);
+		if (!dev->tx_amsdu_active) {
+			memcpy(dev->tx_amsdu_first_eth, eth, eth_len);
+			dev->tx_amsdu_first_len = (u16)eth_len;
+			dev->tx_amsdu_up = up;
+			dev->tx_amsdu_active = true;
+			dev->tx_amsdu_b.count = 1;
+			dev->tx_amsdu_b.pos = 0;
+			queued = true;
+			arm_timer = true;
+		} else if (dev->tx_amsdu_up == up) {
+			if (dev->tx_amsdu_b.count == 1) {
+				rf_2a4m1_amsdu_build_init(&dev->tx_amsdu_b,
+							  dev->tx_amsdu_buf,
+							  sizeof(dev->tx_amsdu_buf),
+							  RF_2A4M1_TX_AMSDU_MAX);
+				if (rf_2a4m1_tx_amsdu_add_eth_locked(
+					    dev, dev->tx_amsdu_first_eth,
+					    dev->tx_amsdu_first_len) &&
+				    rf_2a4m1_tx_amsdu_add_eth_locked(dev, eth, eth_len)) {
+					queued = true;
+				}
+			} else if (rf_2a4m1_tx_amsdu_add_eth_locked(dev, eth, eth_len)) {
+				queued = true;
+			}
+		}
+		if (!queued) {
+			flush_cnt = dev->tx_amsdu_b.count;
+			flush_up = dev->tx_amsdu_up;
+			if (flush_cnt <= 1) {
+				flush_len = dev->tx_amsdu_first_len;
+				flush_buf = kmemdup(dev->tx_amsdu_first_eth,
+						    flush_len, GFP_ATOMIC);
+			} else {
+				flush_len = (unsigned int)dev->tx_amsdu_b.pos;
+				flush_buf = kmemdup(dev->tx_amsdu_buf,
+						    flush_len, GFP_ATOMIC);
+			}
+			dev->tx_amsdu_active = false;
+			dev->tx_amsdu_first_len = 0;
+			dev->tx_amsdu_b.count = 0;
+			dev->tx_amsdu_b.pos = 0;
+		}
+		spin_unlock_bh(&dev->tx_amsdu_lock);
+
+		if (flush_buf && flush_len) {
+			if (flush_cnt <= 1) {
+				(void)rf_2a4m1_usb_hw_data_tx_raw(dev, flush_buf,
+								  flush_len);
+			} else if (!rf_2a4m1_usb_hw_amsdu_tx(dev, flush_buf,
+							     flush_len, flush_up)) {
+				atomic_inc(&dev->tx_amsdu_mpdus);
+				atomic_add((int)flush_cnt, &dev->tx_amsdu_subframes);
+			}
+			kfree(flush_buf);
+		}
+		if (queued) {
+			if (arm_timer)
+				schedule_delayed_work(&dev->tx_amsdu_work,
+						      max_t(unsigned long, 1UL,
+							    msecs_to_jiffies(1)));
+			return 0;
+		}
+		/* Retry once with an empty buffer; if still unable, send raw. */
+		if (!flush_cnt)
+			return rf_2a4m1_usb_hw_data_tx_raw(dev, eth, eth_len);
+	}
+}
+
 void rf_2a4m1_usb_tx_settle(struct rf_2a4m1_dev *dev)
 {
 	if (!usb_wait_anchor_empty_timeout(&dev->tx_anchor, 200))
@@ -10649,8 +11017,8 @@ void rf_2a4m1_tdls_clear_all(struct rf_2a4m1_dev *dev)
 	spin_unlock_bh(&dev->tdls_lock);
 }
 
-int rf_2a4m1_usb_hw_data_tx(struct rf_2a4m1_dev *dev, const u8 *eth,
-			    unsigned int eth_len)
+static int rf_2a4m1_usb_hw_data_tx_raw(struct rf_2a4m1_dev *dev, const u8 *eth,
+				       unsigned int eth_len)
 {
 	struct rf_2a4m1_mpdu m;
 	struct rf_2a4m1_tx_params tp;
@@ -15147,23 +15515,27 @@ MODULE_PARM_DESC(monitor_stealth,
 void rf_2a4m1_apply_rx_filter(struct rf_2a4m1_dev *dev, bool monitor)
 {
 	u32 cfg = monitor ? RF2A4M1_RX_FILTR_MONITOR : (u32)rf2a4m1_rx_filter;
+	bool primary_mon, stealth;
 
 	if (!dev || !dev->hw_inited)
 		return;
-	if (monitor && rf2a4m1_monitor_stealth) {
+	primary_mon = (!dev->ndev || !dev->ndev->ieee80211_ptr ||
+		       dev->ndev->ieee80211_ptr->iftype ==
+		       NL80211_IFTYPE_MONITOR);
+	stealth = monitor && primary_mon && rf2a4m1_monitor_stealth;
+	if (stealth) {
 		if (!dev->auto_rsp_saved) {
 			dev->saved_auto_rsp = rf_2a4m1_reg_read(dev, MT_AUTO_RSP_CFG);
 			dev->auto_rsp_saved = true;
 		}
 		rf_2a4m1_reg_write(dev, MT_AUTO_RSP_CFG, 0);
-	} else if (!monitor && dev->auto_rsp_saved) {
+	} else if (!stealth && dev->auto_rsp_saved) {
 		rf_2a4m1_reg_write(dev, MT_AUTO_RSP_CFG, dev->saved_auto_rsp);
 		dev->auto_rsp_saved = false;
 	}
 	rf_2a4m1_reg_write(dev, MT_RX_FILTR_CFG, cfg);
 	dev_info(dev->dev, "rx filter %s: RX_FILTR_CFG=0x%08x stealth=%d\n",
-		 monitor ? "monitor" : "iface", cfg,
-		 (monitor && rf2a4m1_monitor_stealth) ? 1 : 0);
+		 monitor ? "monitor" : "iface", cfg, stealth ? 1 : 0);
 }
 
 /* MT_RX_FILTR_CFG (0x1400) drop bits (bit=1 drops the frame class in HW). */

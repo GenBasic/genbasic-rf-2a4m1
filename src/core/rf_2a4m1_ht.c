@@ -26,6 +26,46 @@
 static void rf_2a4m1_reorder_advance_one(struct rf_2a4m1_reorder_buf *rb);
 static void rf_2a4m1_reorder_release_front(struct rf_2a4m1_reorder_buf *rb);
 
+void rf_2a4m1_amsdu_build_init(struct rf_2a4m1_amsdu_builder *b, uint8_t *buf, size_t cap, size_t max_len)
+{
+	b->buf     = buf;
+	b->cap     = cap;
+	b->pos     = 0;
+	b->max_len = max_len;
+	b->count   = 0;
+}
+
+bool rf_2a4m1_amsdu_build_add(struct rf_2a4m1_amsdu_builder *b, const rf_2a4m1_mac_addr *da, const rf_2a4m1_mac_addr *sa,
+                     const uint8_t *msdu, uint16_t msdu_len)
+{
+	if (!b || !b->buf || !da || !sa || (!msdu && msdu_len))
+		return false;
+
+	/* Pad the PREVIOUS subframe up to a 4-octet boundary before starting a new one. */
+	size_t pad = 0;
+	if (b->count > 0 && (b->pos & 0x3))
+		pad = 4 - (b->pos & 0x3);
+
+	size_t need = pad + RF_2A4M1_AMSDU_SUBFRAME_HDR_LEN + msdu_len;
+	if (b->pos + need > b->cap || b->pos + need > b->max_len)
+		return false;                       /* would overflow -> write nothing */
+
+	for (size_t i = 0; i < pad; i++)
+		b->buf[b->pos++] = 0x00;
+
+	uint8_t *h = b->buf + b->pos;
+	memcpy(h + 0, da->a, RF_2A4M1_ETH_ALEN);
+	memcpy(h + 6, sa->a, RF_2A4M1_ETH_ALEN);
+	rf_2a4m1_put_be16(h + 12, msdu_len);
+	b->pos += RF_2A4M1_AMSDU_SUBFRAME_HDR_LEN;
+	if (msdu_len) {
+		memcpy(b->buf + b->pos, msdu, msdu_len);
+		b->pos += msdu_len;
+	}
+	b->count++;
+	return true;
+}
+
 bool rf_2a4m1_amsdu_read_next(struct rf_2a4m1_amsdu_reader *r, rf_2a4m1_mac_addr *da, rf_2a4m1_mac_addr *sa,
                      const uint8_t **msdu, uint16_t *msdu_len)
 {
