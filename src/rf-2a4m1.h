@@ -39,7 +39,10 @@ struct dentry;
 #define RF_2A4M1_N_EP_OUT	6
 #define RF_2A4M1_N_EP_IN	2
 #define RF_2A4M1_EP_OUT_CMD	0	/* in-band command / firmware DMA */
+#define RF_2A4M1_EP_OUT_AC_BK	1	/* AC_BK data queue */
 #define RF_2A4M1_EP_OUT_DATA	2	/* AC_BE data queue */
+#define RF_2A4M1_EP_OUT_AC_VI	3	/* AC_VI data queue */
+#define RF_2A4M1_EP_OUT_AC_VO	4	/* AC_VO data queue */
 #define RF_2A4M1_EP_OUT_MGMT	5	/* HCCA; TXINFO qsel MT_QSEL_MGMT */
 #define RF_2A4M1_EP_IN_RX	0	/* packet RX */
 #define RF_2A4M1_EP_IN_CMD	1	/* MCU command-response */
@@ -378,6 +381,8 @@ struct rf_2a4m1_dev {
 	u16			bbp_rd_err;
 	u8			bbp_err_logged;
 	int			cur_channel;
+	u8			cur_bw;
+	bool			cur_ext_below;
 	/* PB1: active regulatory domain and per-channel TX power cap (dBm, ch 1..14). */
 	char			reg_alpha2[3];
 	u32			reg_updates;
@@ -613,7 +618,20 @@ struct rf_2a4m1_dev {
 	 * HT MCS bitrate mask, 1T1R antenna mask, and monitor stealth state. */
 	struct rf_2a4m1_cqm_ctx   cqm;
 	struct rf_2a4m1_txpwr_ctx txpwr;
+	struct mutex		txpwr_lock;
+	struct rf_2a4m1_pno_ctx   pno;
+	spinlock_t		pno_lock;
+	struct delayed_work	pno_work;
+	struct rf_2a4m1_fw_wow_pat_ctx wow;
+	spinlock_t		wow_lock;
+	struct rf_2a4m1_ibss_state ibss;
+	struct mutex		ibss_lock;
+	struct delayed_work	ibss_bcn_work;
+	struct rf_2a4m1_rf_freq_cal freq_cal;
+	struct rf_2a4m1_rf_tssi_loop tssi_loop;
+	u32			cal_tick_div;
 	u8			tx_mcs_mask;
+	u32			tx_legacy_mask;
 	u32			tx_ant_mask;
 	u32			rx_ant_mask;
 	u32			saved_auto_rsp;
@@ -684,7 +702,10 @@ struct rf_2a4m1_dev {
 	struct ieee80211_channel *roc_chan;
 	u64			roc_cookie;
 	int			roc_saved_ch;
+	u8			roc_saved_bw;
+	bool			roc_saved_ext_below;
 	bool			roc_active;
+	bool			roc_offchan_sta;
 
 	/*
 	 * Scan (cfg80211 .scan): a glue-driven channel-hop sweep TXes
@@ -936,9 +957,11 @@ struct rf_2a4m1_dev {
 	bool			hw_key_installed;
 	/* What the key tables hold now. The core replaces its keys on a rekey and makes no
 	 * HAL call, so rf_2a4m1_sta_after_rx() compares these after every frame it delivers. */
-	u8			hw_tk[16];
-	u8			hw_gtk[16];
+	u8			hw_tk[RF_2A4M1_SME_TK256_LEN];
+	u8			hw_gtk[RF_2A4M1_SME_GTK256_LEN];
 	u8			hw_gtk_keyid;
+	u8			sta_group_cipher;
+	atomic64_t		sw_tx_pn;
 	/* The SME is handling an EAPOL frame that came in encrypted (a rekey), so its answer
 	 * goes out encrypted too. Written under sme_lock. */
 	bool			eapol_prot;
@@ -1107,6 +1130,8 @@ int rf_2a4m1_usb_hw_data_tx(struct rf_2a4m1_dev *dev, const u8 *eth,
 int rf_2a4m1_usb_monitor_tx(struct rf_2a4m1_dev *dev, const u8 *data,
 			    unsigned int len);
 int rf_2a4m1_do_set_channel(struct rf_2a4m1_dev *dev, int channel);
+int rf_2a4m1_do_set_channel_bw(struct rf_2a4m1_dev *dev, int channel,
+			       u8 bw_mhz, bool ext_below);
 extern char *rf_2a4m1_country;
 int rf_2a4m1_ap_start(struct rf_2a4m1_dev *dev, struct net_device *ndev,
 		      struct cfg80211_ap_settings *settings);
@@ -1152,6 +1177,14 @@ int rf_2a4m1_ap_pmf_tx_prepare(struct rf_2a4m1_dev *dev, const u8 *buf,
 int rf_2a4m1_ap_pmf_rx_open(struct rf_2a4m1_dev *dev, const u8 *frame, u16 len,
 			    u8 **out, u16 *out_len);
 void rf_2a4m1_roc_work(struct work_struct *w);
+void rf_2a4m1_pno_work(struct work_struct *w);
+void rf_2a4m1_usb_apply_tx_power_locked(struct rf_2a4m1_dev *dev);
+void rf_2a4m1_wow_wakeup_fire(struct rf_2a4m1_dev *dev,
+			      const struct rf_2a4m1_fw_wow_wakeup *wu);
+void rf_2a4m1_ibss_bcn_work(struct work_struct *w);
+void rf_2a4m1_usb_set_bssid(struct rf_2a4m1_dev *dev, const u8 *bssid);
+int rf_2a4m1_usb_ibss_data_tx(struct rf_2a4m1_dev *dev, const u8 *eth,
+			      unsigned int eth_len);
 void rf_2a4m1_sta_rx_mgmt(struct rf_2a4m1_dev *dev, const u8 *frame, u16 len,
 			  int rssi_dbm);
 void rf_2a4m1_sme_action_rx_cb(void *ctx, const u8 *hdr, const u8 *body,

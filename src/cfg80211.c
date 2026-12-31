@@ -55,7 +55,8 @@ static struct ieee80211_rate rf_2a4m1_rates[] = {
 	RATE(240, 0), RATE(360, 0), RATE(480, 0), RATE(540, 0),
 };
 
-/* HT: HT20, SGI-20, 1-stream MCS 0-7 (AP is 20 MHz only; do not advertise HT40). */
+/* HT: HT20/HT40, SGI-20/40, Greenfield, RX-STBC, 1-stream MCS 0-7 + MCS 32
+ * (matching mainline drivers/net/wireless/mediatek/mt7601u/init.c). */
 static struct ieee80211_supported_band rf_2a4m1_band_2ghz = {
 	.band		= NL80211_BAND_2GHZ,
 	.channels	= rf_2a4m1_channels,
@@ -64,13 +65,16 @@ static struct ieee80211_supported_band rf_2a4m1_band_2ghz = {
 	.n_bitrates	= ARRAY_SIZE(rf_2a4m1_rates),
 	.ht_cap = {
 		.ht_supported = true,
-		.cap = IEEE80211_HT_CAP_SGI_20 |
-		       IEEE80211_HT_CAP_RX_STBC,
+		.cap = IEEE80211_HT_CAP_SUP_WIDTH_20_40 |
+		       IEEE80211_HT_CAP_GRN_FLD |
+		       IEEE80211_HT_CAP_SGI_20 |
+		       IEEE80211_HT_CAP_SGI_40 |
+		       (1 << IEEE80211_HT_CAP_RX_STBC_SHIFT),
 		.ampdu_factor = IEEE80211_HT_MAX_AMPDU_64K,
-		.ampdu_density = IEEE80211_HT_MPDU_DENSITY_4,
+		.ampdu_density = IEEE80211_HT_MPDU_DENSITY_2,
 		.mcs = {
-			.rx_mask = { 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
-			.rx_highest = cpu_to_le16(72),	/* MCS7 HT20 SGI */
+			.rx_mask = { 0xff, 0, 0, 0, 0x01, 0, 0, 0, 0, 0 },
+			.rx_highest = cpu_to_le16(150),	/* MCS7 HT40 SGI */
 			.tx_params = IEEE80211_HT_MCS_TX_DEFINED,
 		},
 	},
@@ -81,6 +85,8 @@ static const u32 rf_2a4m1_cipher_suites[] = {
 	WLAN_CIPHER_SUITE_WEP104,
 	WLAN_CIPHER_SUITE_TKIP,
 	WLAN_CIPHER_SUITE_CCMP,
+	WLAN_CIPHER_SUITE_GCMP,		/* host SW offload via core gcmp.c */
+	WLAN_CIPHER_SUITE_GCMP_256,	/* host SW offload via core gcmp.c (Suite-B 192) */
 	WLAN_CIPHER_SUITE_AES_CMAC,	/* 00-0f-ac:6; hostapd 2.10 reads this as WPA_DRIVER_CAPA_ENC_BIP */
 };
 
@@ -178,6 +184,10 @@ static int rf_2a4m1_ndo_set_mac_address(struct net_device *ndev, void *addr)
 
 static void rf_2a4m1_scan_stop(struct rf_2a4m1_dev *dev);
 
+static void rf_2a4m1_roc_cancel_all(struct rf_2a4m1_dev *dev);
+static void rf_2a4m1_pno_cancel_all(struct rf_2a4m1_dev *dev, bool notify);
+static void rf_2a4m1_ibss_stop(struct rf_2a4m1_dev *dev);
+
 static int rf_2a4m1_ndo_stop(struct net_device *ndev)
 {
 	struct rf_2a4m1_dev *dev = rf_2a4m1_from_ndev(ndev);
@@ -185,8 +195,12 @@ static int rf_2a4m1_ndo_stop(struct net_device *ndev)
 	netif_stop_queue(ndev);
 	/* cfg80211 frees the scan request on NETDEV_DOWN, so the sweep must be over by then. */
 	rf_2a4m1_scan_stop(dev);
-	dev->roc_active = false;
-	cancel_delayed_work_sync(&dev->roc_work);
+	rf_2a4m1_roc_cancel_all(dev);
+	rf_2a4m1_pno_cancel_all(dev, true);
+	rf_2a4m1_ibss_stop(dev);
+	spin_lock_bh(&dev->wow_lock);
+	rf_2a4m1_fw_wow_pat_disarm(&dev->wow);
+	spin_unlock_bh(&dev->wow_lock);
 	return 0;
 }
 
@@ -199,6 +213,19 @@ static netdev_tx_t rf_2a4m1_ndo_start_xmit(struct sk_buff *skb,
 	if (ndev->ieee80211_ptr &&
 	    ndev->ieee80211_ptr->iftype == NL80211_IFTYPE_MONITOR) {
 		rf_2a4m1_usb_monitor_tx(dev, skb->data, skb->len);
+		dev_kfree_skb(skb);
+		return NETDEV_TX_OK;
+	}
+
+	if (ndev->ieee80211_ptr &&
+	    ndev->ieee80211_ptr->iftype == NL80211_IFTYPE_ADHOC) {
+		ret = rf_2a4m1_usb_ibss_data_tx(dev, skb->data, skb->len);
+		if (!ret) {
+			ndev->stats.tx_packets++;
+			ndev->stats.tx_bytes += skb->len;
+		} else {
+			ndev->stats.tx_dropped++;
+		}
 		dev_kfree_skb(skb);
 		return NETDEV_TX_OK;
 	}
@@ -441,6 +468,17 @@ void rf_2a4m1_sta_after_rx(struct rf_2a4m1_dev *dev)
 		dev_info(dev->dev, "link lost: subtype=%u reason=%u protected=%u\n",
 			 dev->sme.link_lost_subtype, reason,
 			 dev->sme.link_lost_protected);
+		if (READ_ONCE(dev->wow.armed)) {
+			struct rf_2a4m1_fw_wow_wakeup wu;
+			bool wake;
+
+			spin_lock_bh(&dev->wow_lock);
+			wake = rf_2a4m1_fw_wow_pat_eval_event(
+				&dev->wow, RF_2A4M1_FW_WOW_TRIG_DISCONNECT, &wu);
+			spin_unlock_bh(&dev->wow_lock);
+			if (wake)
+				rf_2a4m1_wow_wakeup_fire(dev, &wu);
+		}
 		cfg80211_disconnected(dev->ndev, reason, NULL, 0, false, GFP_KERNEL);
 		return;
 	}
@@ -984,13 +1022,25 @@ void rf_2a4m1_scan_rx_bss(struct rf_2a4m1_dev *dev, const u8 *frame, u16 len,
 	struct cfg80211_bss *bss;
 	u16 freq;
 
+	bool pno_active;
+	u64 pno_reqid = 0;
+
 	if (len < 36)			/* 24 hdr + 12 fixed (tsf/bcn-int/cap) */
 		return;
 
 	spin_lock_bh(&dev->scan_lock);
 	freq = dev->scan_req ? dev->scan_cur_freq : 0;
 	spin_unlock_bh(&dev->scan_lock);
-	if (!freq)			/* no scan in flight, or between channels */
+	spin_lock_bh(&dev->pno_lock);
+	pno_active = dev->pno.active;
+	pno_reqid = dev->pno.reqid;
+	spin_unlock_bh(&dev->pno_lock);
+	if (!freq && (pno_active ||
+		      READ_ONCE(dev->ibss.state) == RF_2A4M1_IBSS_STATE_JOINED) &&
+	    dev->cur_channel >= 1 && dev->cur_channel <= 14)
+		freq = ieee80211_channel_to_frequency(dev->cur_channel,
+						      NL80211_BAND_2GHZ);
+	if (!freq)			/* no scan, PNO, or IBSS in flight */
 		return;
 
 	chan = ieee80211_get_channel(dev->wiphy, freq);
@@ -1003,6 +1053,85 @@ void rf_2a4m1_scan_rx_bss(struct rf_2a4m1_dev *dev, const u8 *frame, u16 len,
 					(s32)rssi * 100, GFP_KERNEL);
 	if (bss)
 		cfg80211_put_bss(dev->wiphy, bss);
+
+	if (pno_active) {
+		const u8 *ies = frame + 36;
+		size_t ie_len = len - 36;
+		const u8 *ssid = NULL;
+		size_t ssid_len = 0;
+		size_t pos = 0;
+		bool matched = false;
+
+		while (pos + 2 <= ie_len) {
+			u8 id = ies[pos];
+			u8 elen = ies[pos + 1];
+
+			if (pos + 2 + elen > ie_len)
+				break;
+			if (id == WLAN_EID_SSID) {
+				ssid = ies + pos + 2;
+				ssid_len = elen;
+				break;
+			}
+			pos += 2 + elen;
+		}
+		spin_lock_bh(&dev->pno_lock);
+		if (dev->pno.active) {
+			matched = rf_2a4m1_pno_on_bss(&dev->pno, frame + 16,
+						      ssid, ssid_len,
+						      (u8)chan->hw_value, rssi);
+			pno_reqid = dev->pno.reqid;
+		}
+		spin_unlock_bh(&dev->pno_lock);
+		if (matched)
+			cfg80211_sched_scan_results(dev->wiphy, pno_reqid);
+	}
+	/* IBSS beacon RX -> core §11.1.3.4 TSF merge FSM. */
+	if (dev->ibss.state == RF_2A4M1_IBSS_STATE_JOINED &&
+	    (get_unaligned_le16(frame + 34) & WLAN_CAPABILITY_IBSS)) {
+		const u8 *ies = frame + 36;
+		size_t ie_len = len - 36;
+		const u8 *ssid = NULL;
+		u8 ssid_len = 0;
+		size_t pos = 0;
+		rf_2a4m1_mac_addr pmac, pbssid;
+		bool merged = false;
+		u64 ptsf = get_unaligned_le64(frame + 24);
+
+		while (pos + 2 <= ie_len) {
+			u8 id = ies[pos];
+			u8 elen = ies[pos + 1];
+
+			if (pos + 2 + elen > ie_len)
+				break;
+			if (id == WLAN_EID_SSID && elen <= RF_2A4M1_IBSS_MAX_SSID_LEN) {
+				ssid = ies + pos + 2;
+				ssid_len = elen;
+				break;
+			}
+			pos += 2 + elen;
+		}
+		if (ssid && ssid_len) {
+			memcpy(pmac.a, frame + 10, ETH_ALEN);
+			memcpy(pbssid.a, frame + 16, ETH_ALEN);
+			mutex_lock(&dev->ibss_lock);
+			if (dev->ibss.state == RF_2A4M1_IBSS_STATE_JOINED) {
+				rf_2a4m1_ibss_on_beacon(&dev->ibss, &pmac, &pbssid,
+							ssid, ssid_len, ptsf,
+							(s8)rssi,
+							jiffies_to_msecs(jiffies),
+							&merged);
+				if (merged) {
+					rf_2a4m1_usb_set_bssid(dev, dev->ibss.bssid.a);
+					if (dev->ndev)
+						cfg80211_ibss_joined(dev->ndev,
+								     dev->ibss.bssid.a,
+								     chan, GFP_KERNEL);
+				}
+			}
+			mutex_unlock(&dev->ibss_lock);
+		}
+	}
 }
 
 /*
@@ -1420,8 +1549,8 @@ static int rf_2a4m1_cfg_scan(struct wiphy *wiphy,
 
 	if (dev->state == RF_2A4M1_STATE_REMOVING)
 		return -ENODEV;
-	/* A sweep would hop under the handshake, or take our own BSS off its channel. */
-	if (dev->connect_pending || dev->ap_up)
+	/* A sweep would hop under the handshake, an active ROC, or take our own BSS off its channel. */
+	if (dev->connect_pending || dev->ap_up || READ_ONCE(dev->roc_active))
 		return -EBUSY;
 
 	spin_lock_bh(&dev->scan_lock);
@@ -1802,6 +1931,22 @@ static int rf_2a4m1_cfg_connect(struct wiphy *wiphy, struct net_device *ndev,
 	rf_2a4m1_sme_init(&dev->sme, RF_2A4M1_SME_ROLE_STA, &dev->macaddr,
 			  pmk, &rf_2a4m1_sme_crypto_real, 0);
 	memzero_explicit(pmk, sizeof(pmk));
+	/* Select host-offloaded GCMP-128 / GCMP-256 when requested by nl80211. */
+	if (conn->crypto.n_ciphers_pairwise > 0) {
+		if (conn->crypto.ciphers_pairwise[0] == WLAN_CIPHER_SUITE_GCMP)
+			rf_2a4m1_sme_set_pairwise_cipher(&dev->sme,
+							 RF_2A4M1_PMF_CIPHER_GCMP128);
+		else if (conn->crypto.ciphers_pairwise[0] == WLAN_CIPHER_SUITE_GCMP_256)
+			rf_2a4m1_sme_set_pairwise_cipher(&dev->sme,
+							 RF_2A4M1_PMF_CIPHER_GCMP256);
+	}
+	if (conn->crypto.cipher_group == WLAN_CIPHER_SUITE_GCMP)
+		dev->sta_group_cipher = RF_2A4M1_PMF_CIPHER_GCMP128;
+	else if (conn->crypto.cipher_group == WLAN_CIPHER_SUITE_GCMP_256)
+		dev->sta_group_cipher = RF_2A4M1_PMF_CIPHER_GCMP256;
+	else
+		dev->sta_group_cipher = RF_2A4M1_PMF_CIPHER_CCMP128;
+	atomic64_set(&dev->sw_tx_pn, 0);
 	/* After sme_init, which clears the whole SME: set before it, sae_h2e had no effect. */
 	dev->sme.sae_h2e_mode = (u8)rf_2a4m1_sae_h2e;
 	/* 0xffff, not 0: a zero-init made `ap=0` (the AP used hunt-and-peck) unreadable from
@@ -1936,6 +2081,7 @@ static int rf_2a4m1_cfg_disconnect(struct wiphy *wiphy, struct net_device *ndev,
 	mutex_unlock(&dev->sme_lock);
 	/* A scan should not be live during a disconnect (cfg80211 serializes the
 	 * two), but abort one defensively so no sweep outlives the link. */
+	rf_2a4m1_roc_cancel_all(dev);
 	rf_2a4m1_scan_stop(dev);
 	/*
 	 * The encrypted-data-plane tally: tx_ccmp = frames HW-encrypted + radiated,
@@ -2151,9 +2297,19 @@ static int rf_2a4m1_cfg_change_iface(struct wiphy *wiphy,
 
 	if (type != NL80211_IFTYPE_STATION &&
 	    type != NL80211_IFTYPE_AP &&
-	    type != NL80211_IFTYPE_MONITOR)
+	    type != NL80211_IFTYPE_MONITOR &&
+	    type != NL80211_IFTYPE_ADHOC)
 		return -EOPNOTSUPP;
+	if (params && params->use_4addr > 0 && type != NL80211_IFTYPE_STATION)
+		return -EOPNOTSUPP;
+	rf_2a4m1_roc_cancel_all(dev);
+	if (type != NL80211_IFTYPE_ADHOC)
+		rf_2a4m1_ibss_stop(dev);
 	ndev->ieee80211_ptr->iftype = type;
+	if (params && params->use_4addr >= 0)
+		dev->wdev.use_4addr = (params->use_4addr != 0);
+	else if (type != NL80211_IFTYPE_STATION)
+		dev->wdev.use_4addr = false;
 	ndev->type = (type == NL80211_IFTYPE_MONITOR) ?
 		ARPHRD_IEEE80211_RADIOTAP : ARPHRD_ETHER;
 	rf_2a4m1_apply_rx_filter(dev, type == NL80211_IFTYPE_MONITOR);
@@ -2182,7 +2338,9 @@ static int rf_2a4m1_cfg_set_monitor_channel(struct wiphy *wiphy,
 	if (!dev->hw_inited || !dev->ee.valid)
 		return -ENODEV;
 	ch = ieee80211_frequency_to_channel(chandef->chan->center_freq);
-	return rf_2a4m1_do_set_channel(dev, ch);
+	return rf_2a4m1_do_set_channel_bw(dev, ch,
+					  chandef->width == NL80211_CHAN_WIDTH_40 ? 40 : 20,
+					  chandef->center_freq1 < chandef->chan->center_freq);
 }
 
 /*
@@ -2437,7 +2595,9 @@ static int rf_2a4m1_cfg_channel_switch(struct wiphy *wiphy,
 	ch = ieee80211_frequency_to_channel(params->chandef.chan->center_freq);
 	if (ch < 1 || ch > 14)
 		return -EINVAL;
-	ret = rf_2a4m1_do_set_channel(dev, ch);
+	ret = rf_2a4m1_do_set_channel_bw(dev, ch,
+					 params->chandef.width == NL80211_CHAN_WIDTH_40 ? 40 : 20,
+					 params->chandef.center_freq1 < params->chandef.chan->center_freq);
 	if (ret)
 		return ret;
 	ret = rf_2a4m1_ap_change_beacon(dev, &params->beacon_after);
@@ -2473,25 +2633,74 @@ static int rf_2a4m1_cfg_set_wiphy_params(struct wiphy *wiphy,
 	return 0;
 }
 
+static void rf_2a4m1_sta_tx_null_pm(struct rf_2a4m1_dev *dev, bool ps)
+{
+	u8 null_f[24];
+
+	if (!dev || !dev->ndev || !dev->sta_linked)
+		return;
+	memset(null_f, 0, sizeof(null_f));
+	/* Data(2) | Null(4) = 0x48; ToDS=1 (0x01) | PM=(ps ? 0x10 : 0x00). */
+	null_f[0] = 0x48;
+	null_f[1] = 0x01 | (ps ? 0x10 : 0x00);
+	memcpy(null_f + 4, dev->connect_bssid, ETH_ALEN);
+	memcpy(null_f + 10, dev->ndev->dev_addr, ETH_ALEN);
+	memcpy(null_f + 16, dev->connect_bssid, ETH_ALEN);
+	(void)rf_2a4m1_ap_mgmt_submit(dev, null_f, sizeof(null_f), false);
+}
+
+static void rf_2a4m1_roc_finish(struct rf_2a4m1_dev *dev, bool notify)
+{
+	struct ieee80211_channel *chan;
+	u64 cookie;
+	int saved_ch;
+	u8 saved_bw;
+	bool saved_ext_below;
+	bool was_offchan_sta;
+
+	if (!READ_ONCE(dev->roc_active))
+		return;
+	chan = dev->roc_chan;
+	cookie = dev->roc_cookie;
+	saved_ch = dev->roc_saved_ch;
+	saved_bw = dev->roc_saved_bw;
+	saved_ext_below = dev->roc_saved_ext_below;
+	was_offchan_sta = dev->roc_offchan_sta;
+
+	/* Restore operating channel/width and wake AP/TX queue BEFORE clearing
+	 * roc_active so no concurrent TX or new ROC races while off-channel. */
+	if (saved_ch >= 1 && saved_ch <= 14 &&
+	    (saved_ch != dev->cur_channel || saved_bw != dev->cur_bw ||
+	     saved_ext_below != dev->cur_ext_below))
+		(void)rf_2a4m1_do_set_channel_bw(dev, saved_ch, saved_bw,
+						 saved_ext_below);
+	if (was_offchan_sta) {
+		rf_2a4m1_sta_tx_null_pm(dev, false);
+		if (dev->ndev && netif_running(dev->ndev))
+			netif_wake_queue(dev->ndev);
+	}
+	dev->roc_chan = NULL;
+	dev->roc_offchan_sta = false;
+	WRITE_ONCE(dev->roc_active, false);
+	if (notify && chan && dev->ndev)
+		cfg80211_remain_on_channel_expired(&dev->wdev, cookie, chan,
+						   GFP_KERNEL);
+}
+
+static void rf_2a4m1_roc_cancel_all(struct rf_2a4m1_dev *dev)
+{
+	if (!dev)
+		return;
+	cancel_delayed_work_sync(&dev->roc_work);
+	rf_2a4m1_roc_finish(dev, true);
+}
+
 void rf_2a4m1_roc_work(struct work_struct *w)
 {
 	struct rf_2a4m1_dev *dev =
 		container_of(to_delayed_work(w), struct rf_2a4m1_dev, roc_work);
-	struct ieee80211_channel *chan;
-	u64 cookie;
-	int saved_ch;
 
-	if (!dev->roc_active)
-		return;
-	dev->roc_active = false;
-	chan = dev->roc_chan;
-	cookie = dev->roc_cookie;
-	saved_ch = dev->roc_saved_ch;
-	dev->roc_chan = NULL;
-	if (saved_ch >= 1 && saved_ch <= 14 && saved_ch != dev->cur_channel)
-		(void)rf_2a4m1_do_set_channel(dev, saved_ch);
-	if (chan && dev->ndev)
-		cfg80211_remain_on_channel_expired(&dev->wdev, cookie, chan, GFP_KERNEL);
+	rf_2a4m1_roc_finish(dev, true);
 }
 
 #if LINUX_VERSION_CODE < KERNEL_VERSION(7, 3, 0)
@@ -2503,23 +2712,44 @@ static int rf_2a4m1_do_roc(struct rf_2a4m1_dev *dev, struct wireless_dev *wdev,
 			   u64 cookie)
 {
 	int ch, ret;
+	bool offchan_sta = false;
 
 	if (!dev || !wdev || !chan)
 		return -EINVAL;
 	if (chan->band != NL80211_BAND_2GHZ)
 		return -EINVAL;
-	if (dev->roc_active)
+	if (READ_ONCE(dev->roc_active) || dev->scan_req || dev->connect_pending)
 		return -EBUSY;
 	ch = ieee80211_frequency_to_channel(chan->center_freq);
 	if (ch < 1 || ch > 14)
 		return -EINVAL;
+	if (dev->ap_up && ch != dev->cur_channel)
+		return -EBUSY;
 	dev->roc_saved_ch = dev->cur_channel;
+	dev->roc_saved_bw = dev->cur_bw ? dev->cur_bw : 20;
+	dev->roc_saved_ext_below = dev->cur_ext_below;
+	if (dev->sta_linked && ch != dev->cur_channel) {
+		if (dev->ndev)
+			netif_stop_queue(dev->ndev);
+		rf_2a4m1_sta_tx_null_pm(dev, true);
+		/* Give the async Null-Data PM=1 frame time to transmit on the
+		 * home channel before tuning the radio off-channel. */
+		usleep_range(2000, 3000);
+		offchan_sta = true;
+	}
 	ret = rf_2a4m1_do_set_channel(dev, ch);
-	if (ret)
+	if (ret) {
+		if (offchan_sta) {
+			rf_2a4m1_sta_tx_null_pm(dev, false);
+			if (dev->ndev && netif_running(dev->ndev))
+				netif_wake_queue(dev->ndev);
+		}
 		return ret;
+	}
 	dev->roc_chan = chan;
 	dev->roc_cookie = cookie;
-	dev->roc_active = true;
+	dev->roc_offchan_sta = offchan_sta;
+	WRITE_ONCE(dev->roc_active, true);
 	cfg80211_ready_on_channel(wdev, cookie, chan, duration, GFP_KERNEL);
 	schedule_delayed_work(&dev->roc_work, msecs_to_jiffies(duration ? duration : 10));
 	return 0;
@@ -2567,24 +2797,12 @@ static int rf_2a4m1_cfg_cancel_roc(struct wiphy *wiphy,
 				   struct wireless_dev *wdev, u64 cookie)
 {
 	struct rf_2a4m1_dev *dev = rf_2a4m1_from_wiphy(wiphy);
-	struct ieee80211_channel *chan;
-	int saved_ch;
 
 	if (!dev || !wdev)
 		return -EINVAL;
-	if (!dev->roc_active || dev->roc_cookie != cookie)
+	if (!READ_ONCE(dev->roc_active) || dev->roc_cookie != cookie)
 		return -ENOENT;
-	cancel_delayed_work_sync(&dev->roc_work);
-	if (!dev->roc_active)
-		return 0;
-	dev->roc_active = false;
-	chan = dev->roc_chan;
-	saved_ch = dev->roc_saved_ch;
-	dev->roc_chan = NULL;
-	if (saved_ch >= 1 && saved_ch <= 14 && saved_ch != dev->cur_channel)
-		(void)rf_2a4m1_do_set_channel(dev, saved_ch);
-	if (chan)
-		cfg80211_remain_on_channel_expired(wdev, cookie, chan, GFP_KERNEL);
+	rf_2a4m1_roc_cancel_all(dev);
 	return 0;
 }
 
@@ -3126,7 +3344,12 @@ void rf_2a4m1_sta_rx_mgmt(struct rf_2a4m1_dev *dev, const u8 *frame, u16 len,
 	} else if (sub != (IEEE80211_STYPE_PROBE_REQ >> 4)) {
 		return;
 	}
-	freq = dev->connect_chan ? dev->connect_chan->center_freq : 2412;
+	if (READ_ONCE(dev->roc_active) && dev->roc_chan)
+		freq = dev->roc_chan->center_freq;
+	else if (dev->connect_chan)
+		freq = dev->connect_chan->center_freq;
+	else
+		freq = 2412;
 	cfg80211_rx_mgmt(wdev, freq, rssi_dbm, frame, len, 0);
 }
 
@@ -3390,8 +3613,10 @@ static int rf_2a4m1_cfg_get_tx_power(struct wiphy *wiphy,
 			? (int)rf_2a4m1_band_2ghz.channels[0].max_reg_power
 			: (int)rf_2a4m1_band_2ghz.channels[0].max_power;
 	}
+	mutex_lock(&dev->txpwr_lock);
 	rf_2a4m1_txpwr_set_reg_chan(&dev->txpwr, ch, pwr * 4);
 	*dbm = rf_2a4m1_txpwr_resolve_qdbm(&dev->txpwr, ch, 0) / 4;
+	mutex_unlock(&dev->txpwr_lock);
 	return 0;
 }
 
@@ -3411,20 +3636,29 @@ static int rf_2a4m1_cfg_set_tx_power(struct wiphy *wiphy,
 	(void)wdev;
 	switch (type) {
 	case NL80211_TX_POWER_AUTOMATIC:
+		mutex_lock(&dev->txpwr_lock);
 		dev->tx_power_limited = false;
 		rf_2a4m1_txpwr_set_user(&dev->txpwr, RF_2A4M1_TXPWR_MODE_AUTO, 0);
+		rf_2a4m1_usb_apply_tx_power_locked(dev);
+		mutex_unlock(&dev->txpwr_lock);
 		return 0;
 	case NL80211_TX_POWER_LIMITED:
+		mutex_lock(&dev->txpwr_lock);
 		dev->tx_power_limited = true;
 		dev->tx_power_limit_dbm = clamp_t(int, MBM_TO_DBM(mbm), 0, 20);
 		rf_2a4m1_txpwr_set_user(&dev->txpwr, RF_2A4M1_TXPWR_MODE_LIMIT,
 					dev->tx_power_limit_dbm * 4);
+		rf_2a4m1_usb_apply_tx_power_locked(dev);
+		mutex_unlock(&dev->txpwr_lock);
 		return 0;
 	case NL80211_TX_POWER_FIXED:
+		mutex_lock(&dev->txpwr_lock);
 		dev->tx_power_limited = true;
 		dev->tx_power_limit_dbm = clamp_t(int, MBM_TO_DBM(mbm), 0, 20);
 		rf_2a4m1_txpwr_set_user(&dev->txpwr, RF_2A4M1_TXPWR_MODE_FIXED,
 					dev->tx_power_limit_dbm * 4);
+		rf_2a4m1_usb_apply_tx_power_locked(dev);
+		mutex_unlock(&dev->txpwr_lock);
 		return 0;
 	default:
 		return -EINVAL;
@@ -3456,10 +3690,16 @@ static int rf_2a4m1_cfg_get_channel(struct wiphy *wiphy,
 		chan = dev->connect_chan;
 	if (!chan)
 		return -ENODATA;
-	cfg80211_chandef_create(chandef, chan,
-				(dev->sta_linked || dev->ap_up)
-					? NL80211_CHAN_HT20
-					: NL80211_CHAN_NO_HT);
+	if (dev->cur_bw == 40)
+		cfg80211_chandef_create(chandef, chan,
+					dev->cur_ext_below
+						? NL80211_CHAN_HT40MINUS
+						: NL80211_CHAN_HT40PLUS);
+	else
+		cfg80211_chandef_create(chandef, chan,
+					(dev->sta_linked || dev->ap_up)
+						? NL80211_CHAN_HT20
+						: NL80211_CHAN_NO_HT);
 	return 0;
 }
 
@@ -3672,13 +3912,14 @@ static int rf_2a4m1_cfg_set_bitrate_mask(struct wiphy *wiphy,
 	if (!dev || !mask)
 		return -EINVAL;
 	mcs_mask = mask->control[NL80211_BAND_2GHZ].ht_mcs[0];
-	leg_mask = mask->control[NL80211_BAND_2GHZ].legacy;
+	leg_mask = mask->control[NL80211_BAND_2GHZ].legacy & 0xfffu;
 	if (!mcs_mask && !leg_mask)
 		return -EINVAL;
 	spin_lock_bh(&dev->link_lock);
-	dev->tx_mcs_mask = mcs_mask ? mcs_mask : 0xffu;
-	if (!(dev->tx_mcs_mask & BIT(dev->tx_rc.cur_mcs & 7u))) {
-		int hi = fls(dev->tx_mcs_mask) - 1;
+	dev->tx_mcs_mask = mcs_mask;
+	dev->tx_legacy_mask = leg_mask;
+	if (mcs_mask && !(mcs_mask & BIT(dev->tx_rc.cur_mcs & 7u))) {
+		int hi = fls(mcs_mask) - 1;
 		dev->tx_rc.cur_mcs = (hi >= 0) ? (u8)hi : 0u;
 	}
 	spin_unlock_bh(&dev->link_lock);
@@ -3753,12 +3994,15 @@ static int rf_2a4m1_cfg_set_sar_specs(struct wiphy *wiphy,
 
 	if (!dev || !sar || sar->type != NL80211_SAR_TYPE_POWER)
 		return -EINVAL;
+	mutex_lock(&dev->txpwr_lock);
 	for (i = 0; i < sar->num_sub_specs; i++) {
 		if (sar->sub_specs[i].freq_range_index == 0)
 			rf_2a4m1_txpwr_set_sar(&dev->txpwr,
 					       RF_2A4M1_TXPWR_BAND_2G, true,
 					       sar->sub_specs[i].power);
 	}
+	rf_2a4m1_usb_apply_tx_power_locked(dev);
+	mutex_unlock(&dev->txpwr_lock);
 	return 0;
 }
 #endif
@@ -3770,7 +4014,484 @@ static const struct ethtool_ops rf_2a4m1_ethtool_ops = {
 	.get_ethtool_stats	= rf_2a4m1_ethtool_get_stats,
 };
 
+static void rf_2a4m1_pno_cancel_all(struct rf_2a4m1_dev *dev, bool notify)
+{
+	u64 reqid = 0;
+	bool was_active = false;
+
+	if (!dev)
+		return;
+	cancel_delayed_work_sync(&dev->pno_work);
+	spin_lock_bh(&dev->pno_lock);
+	if (dev->pno.active) {
+		was_active = true;
+		reqid = dev->pno.reqid;
+		rf_2a4m1_pno_stop(&dev->pno);
+	}
+	spin_unlock_bh(&dev->pno_lock);
+	if (notify && was_active && dev->wiphy)
+		cfg80211_sched_scan_stopped(dev->wiphy, reqid);
+}
+
+void rf_2a4m1_pno_work(struct work_struct *w)
+{
+	struct rf_2a4m1_dev *dev =
+		container_of(to_delayed_work(w), struct rf_2a4m1_dev, pno_work);
+	u32 next_ms = 0;
+	u64 reqid = 0;
+	bool active;
+
+	if (!dev || dev->state == RF_2A4M1_STATE_REMOVING)
+		return;
+	spin_lock_bh(&dev->pno_lock);
+	active = dev->pno.active;
+	if (active) {
+		reqid = dev->pno.reqid;
+		rf_2a4m1_pno_clear_results(&dev->pno);
+		next_ms = rf_2a4m1_pno_next_interval_ms(&dev->pno);
+	}
+	spin_unlock_bh(&dev->pno_lock);
+	if (!active)
+		return;
+	if (next_ms == 0) {
+		cfg80211_sched_scan_stopped(dev->wiphy, reqid);
+		return;
+	}
+	/* If idle, tune channels 1/6/11 briefly so passive beacons feed pno_on_bss. */
+	if (!dev->sta_linked && !dev->connect_pending && !dev->ap_up &&
+	    !dev->scan_req && !READ_ONCE(dev->roc_active)) {
+		static const int pno_chs[3] = { 1, 6, 11 };
+		int i;
+
+		for (i = 0; i < 3; i++) {
+			if (!READ_ONCE(dev->pno.active) ||
+			    dev->state == RF_2A4M1_STATE_REMOVING ||
+			    dev->scan_req || dev->sta_linked ||
+			    dev->connect_pending || dev->ap_up ||
+			    READ_ONCE(dev->roc_active))
+				break;
+			(void)rf_2a4m1_do_set_channel(dev, pno_chs[i]);
+			msleep(40);
+		}
+	}
+	if (READ_ONCE(dev->pno.active) && dev->state != RF_2A4M1_STATE_REMOVING)
+		schedule_delayed_work(&dev->pno_work, msecs_to_jiffies(next_ms));
+}
+
+static int rf_2a4m1_cfg_sched_scan_start(struct wiphy *wiphy,
+					 struct net_device *ndev,
+					 struct cfg80211_sched_scan_request *req)
+{
+	struct rf_2a4m1_dev *dev = rf_2a4m1_from_wiphy(wiphy);
+	u32 first_ms = 10000;
+	int i;
+
+	(void)ndev;
+	if (!dev || !req)
+		return -EINVAL;
+	if (dev->state == RF_2A4M1_STATE_REMOVING)
+		return -ENODEV;
+	spin_lock_bh(&dev->pno_lock);
+	if (dev->pno.active) {
+		spin_unlock_bh(&dev->pno_lock);
+		return -EBUSY;
+	}
+	rf_2a4m1_pno_init(&dev->pno);
+	for (i = 0; i < req->n_match_sets && i < (int)RF_2A4M1_PNO_MAX_MATCHSETS; i++) {
+		s32 th = req->match_sets[i].rssi_thold;
+
+		rf_2a4m1_pno_add_matchset(&dev->pno,
+					  req->match_sets[i].ssid.ssid,
+					  req->match_sets[i].ssid.ssid_len,
+					  th != NL80211_SCAN_RSSI_THOLD_OFF,
+					  th);
+	}
+	if (req->n_scan_plans > 0 && req->scan_plans) {
+		for (i = 0; i < req->n_scan_plans && i < (int)RF_2A4M1_PNO_MAX_PLANS; i++) {
+			u32 iv_ms = req->scan_plans[i].interval * 1000u;
+
+			if (!iv_ms)
+				iv_ms = 10000u;
+			rf_2a4m1_pno_add_plan(&dev->pno, iv_ms,
+					      req->scan_plans[i].iterations);
+		}
+		first_ms = req->scan_plans[0].interval ?
+			   req->scan_plans[0].interval * 1000u : 10000u;
+	} else {
+		rf_2a4m1_pno_add_plan(&dev->pno, 10000u, 0);
+	}
+	if (!rf_2a4m1_pno_start(&dev->pno, req->reqid,
+				req->min_rssi_thold != NL80211_SCAN_RSSI_THOLD_OFF,
+				req->min_rssi_thold)) {
+		spin_unlock_bh(&dev->pno_lock);
+		return -EINVAL;
+	}
+	spin_unlock_bh(&dev->pno_lock);
+	schedule_delayed_work(&dev->pno_work,
+			      msecs_to_jiffies(req->delay ? req->delay * 1000u : first_ms));
+	return 0;
+}
+
+static int rf_2a4m1_cfg_sched_scan_stop(struct wiphy *wiphy,
+					struct net_device *ndev, u64 reqid)
+{
+	struct rf_2a4m1_dev *dev = rf_2a4m1_from_wiphy(wiphy);
+
+	(void)ndev;
+	if (!dev)
+		return -EINVAL;
+	if (!READ_ONCE(dev->pno.active) || dev->pno.reqid != reqid)
+		return -ENOENT;
+	rf_2a4m1_pno_cancel_all(dev, false);
+	return 0;
+}
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 5, 0)
+static int rf_2a4m1_cfg_tdls_mgmt(struct wiphy *wiphy, struct net_device *ndev,
+				  const u8 *peer, int link_id,
+				  u8 action_code, u8 dialog_token,
+				  u16 status_code, u32 peer_capability,
+				  bool initiator, const u8 *buf, size_t len)
+#else
+static int rf_2a4m1_cfg_tdls_mgmt(struct wiphy *wiphy, struct net_device *ndev,
+				  const u8 *peer, u8 action_code,
+				  u8 dialog_token, u16 status_code,
+				  u32 peer_capability, bool initiator,
+				  const u8 *buf, size_t len)
+#endif
+{
+	struct rf_2a4m1_dev *dev = rf_2a4m1_from_wiphy(wiphy);
+	u8 *pkt;
+	size_t o = 0;
+	int ret;
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 5, 0)
+	(void)link_id;
+#endif
+	(void)peer_capability;
+	(void)initiator;
+	if (!dev || !ndev || !peer)
+		return -EINVAL;
+	if (!ndev->ieee80211_ptr ||
+	    ndev->ieee80211_ptr->iftype != NL80211_IFTYPE_STATION ||
+	    !dev->sta_linked)
+		return -ENOTCONN;
+	if (len > 1400)
+		return -EMSGSIZE;
+
+	/* TDLS Discovery Response goes directly as a Public Action mgmt frame
+	 * (IEEE 802.11z §9.6.8.14); all other TDLS frames tunnel through the AP
+	 * as EtherType 0x890D Data frames (§11.21.1). */
+	if (action_code == WLAN_PUB_ACTION_TDLS_DISCOVER_RES) {
+		size_t flen = 24 + 3 + len;
+
+		pkt = kzalloc(flen, GFP_KERNEL);
+		if (!pkt)
+			return -ENOMEM;
+		pkt[0] = IEEE80211_FTYPE_MGMT | IEEE80211_STYPE_ACTION;
+		ether_addr_copy(pkt + 4, peer);
+		ether_addr_copy(pkt + 10, ndev->dev_addr);
+		ether_addr_copy(pkt + 16, dev->connect_bssid);
+		o = 24;
+		pkt[o++] = WLAN_CATEGORY_PUBLIC;
+		pkt[o++] = WLAN_PUB_ACTION_TDLS_DISCOVER_RES;
+		pkt[o++] = dialog_token;
+		if (buf && len) {
+			memcpy(pkt + o, buf, len);
+			o += len;
+		}
+		ret = rf_2a4m1_ap_mgmt_submit(dev, pkt, o, false);
+		kfree(pkt);
+		return ret;
+	}
+
+	pkt = kmalloc(ETH_HLEN + 6 + len, GFP_KERNEL);
+	if (!pkt)
+		return -ENOMEM;
+	ether_addr_copy(pkt, peer);
+	ether_addr_copy(pkt + ETH_ALEN, ndev->dev_addr);
+	pkt[12] = 0x89;
+	pkt[13] = 0x0d;				/* ETH_P_TDLS (0x890D) */
+	o = ETH_HLEN;
+	pkt[o++] = 2;				/* Payload Type = TDLS */
+	pkt[o++] = WLAN_CATEGORY_TDLS;
+	pkt[o++] = action_code;
+	switch (action_code) {
+	case WLAN_TDLS_SETUP_RESPONSE:
+	case WLAN_TDLS_SETUP_CONFIRM:
+		put_unaligned_le16(status_code, pkt + o);
+		o += 2;
+		pkt[o++] = dialog_token;
+		break;
+	case WLAN_TDLS_TEARDOWN:
+		put_unaligned_le16(status_code, pkt + o);
+		o += 2;
+		break;
+	default:
+		pkt[o++] = dialog_token;
+		break;
+	}
+	if (buf && len) {
+		memcpy(pkt + o, buf, len);
+		o += len;
+	}
+	ret = rf_2a4m1_usb_hw_data_tx(dev, pkt, (unsigned int)o);
+	kfree(pkt);
+	return ret;
+}
+
+void rf_2a4m1_wow_wakeup_fire(struct rf_2a4m1_dev *dev,
+			      const struct rf_2a4m1_fw_wow_wakeup *wu)
+{
+	if (!dev || !wu || !wu->trigger)
+		return;
+	if (dev->udev)
+		pm_wakeup_event(&dev->udev->dev, 0);
+#ifdef CONFIG_PM
+	{
+		struct cfg80211_wowlan_wakeup cw;
+
+		memset(&cw, 0, sizeof(cw));
+		cw.pattern_idx = -1;
+		if (wu->trigger & RF_2A4M1_FW_WOW_TRIG_DISCONNECT)
+			cw.disconnect = true;
+		if (wu->trigger & RF_2A4M1_FW_WOW_TRIG_MAGIC_PKT)
+			cw.magic_pkt = true;
+		if (wu->trigger & RF_2A4M1_FW_WOW_TRIG_PATTERNS)
+			cw.pattern_idx = wu->pattern_idx;
+		if (wu->trigger & RF_2A4M1_FW_WOW_TRIG_EAP_IDENT_REQ)
+			cw.eap_identity_req = true;
+		if (wu->trigger & RF_2A4M1_FW_WOW_TRIG_4WAY_HANDSHAKE)
+			cw.four_way_handshake = true;
+		if (wu->trigger & RF_2A4M1_FW_WOW_TRIG_GTK_REKEY_FAIL)
+			cw.gtk_rekey_failure = true;
+		if (dev->ndev)
+			cfg80211_report_wowlan_wakeup(&dev->wdev, &cw, GFP_ATOMIC);
+	}
+#endif
+}
+
+#ifdef CONFIG_PM
+static const struct wiphy_wowlan_support rf_2a4m1_wowlan_support = {
+	.flags = WIPHY_WOWLAN_DISCONNECT |
+		 WIPHY_WOWLAN_MAGIC_PKT |
+		 WIPHY_WOWLAN_EAP_IDENTITY_REQ |
+		 WIPHY_WOWLAN_4WAY_HANDSHAKE,
+	.n_patterns = RF_2A4M1_FW_WOW_MAX_PATTERNS,
+	.pattern_min_len = 1,
+	.pattern_max_len = RF_2A4M1_FW_WOW_MAX_PAT_LEN,
+	.max_pkt_offset = 64,
+};
+
+static int rf_2a4m1_cfg_suspend(struct wiphy *wiphy,
+				struct cfg80211_wowlan *wow)
+{
+	struct rf_2a4m1_dev *dev = rf_2a4m1_from_wiphy(wiphy);
+	u32 trigs = 0;
+	int i;
+
+	if (!dev)
+		return -EINVAL;
+	if (!wow) {
+		spin_lock_bh(&dev->wow_lock);
+		rf_2a4m1_fw_wow_pat_disarm(&dev->wow);
+		spin_unlock_bh(&dev->wow_lock);
+		return 0;
+	}
+	spin_lock_bh(&dev->wow_lock);
+	rf_2a4m1_fw_wow_pat_init(&dev->wow,
+				 dev->ndev ? dev->ndev->dev_addr : dev->macaddr.a);
+	if (wow->disconnect)
+		trigs |= RF_2A4M1_FW_WOW_TRIG_DISCONNECT;
+	if (wow->magic_pkt)
+		trigs |= RF_2A4M1_FW_WOW_TRIG_MAGIC_PKT;
+	if (wow->eap_identity_req)
+		trigs |= RF_2A4M1_FW_WOW_TRIG_EAP_IDENT_REQ;
+	if (wow->four_way_handshake)
+		trigs |= RF_2A4M1_FW_WOW_TRIG_4WAY_HANDSHAKE;
+	if (wow->n_patterns > 0 && wow->patterns) {
+		trigs |= RF_2A4M1_FW_WOW_TRIG_PATTERNS;
+		for (i = 0; i < wow->n_patterns &&
+		     i < (int)RF_2A4M1_FW_WOW_MAX_PATTERNS; i++) {
+			rf_2a4m1_fw_wow_pat_add(&dev->wow,
+						wow->patterns[i].pattern,
+						wow->patterns[i].mask,
+						wow->patterns[i].pattern_len,
+						(u16)wow->patterns[i].pkt_offset);
+		}
+	}
+	rf_2a4m1_fw_wow_pat_arm(&dev->wow, trigs);
+	spin_unlock_bh(&dev->wow_lock);
+	if (dev->udev && trigs)
+		device_set_wakeup_enable(&dev->udev->dev, true);
+	return 0;
+}
+
+static int rf_2a4m1_cfg_resume(struct wiphy *wiphy)
+{
+	struct rf_2a4m1_dev *dev = rf_2a4m1_from_wiphy(wiphy);
+
+	if (!dev)
+		return -EINVAL;
+	spin_lock_bh(&dev->wow_lock);
+	rf_2a4m1_fw_wow_pat_disarm(&dev->wow);
+	spin_unlock_bh(&dev->wow_lock);
+	return 0;
+}
+
+static void rf_2a4m1_cfg_set_wakeup(struct wiphy *wiphy, bool enabled)
+{
+	struct rf_2a4m1_dev *dev = rf_2a4m1_from_wiphy(wiphy);
+
+	if (dev && dev->udev)
+		device_set_wakeup_enable(&dev->udev->dev, enabled);
+}
+#endif
+
+static void rf_2a4m1_ibss_stop(struct rf_2a4m1_dev *dev)
+{
+	if (!dev)
+		return;
+	cancel_delayed_work_sync(&dev->ibss_bcn_work);
+	mutex_lock(&dev->ibss_lock);
+	if (dev->ibss.state == RF_2A4M1_IBSS_STATE_JOINED) {
+		rf_2a4m1_ibss_leave(&dev->ibss);
+		if (dev->ndev)
+			netif_carrier_off(dev->ndev);
+	}
+	mutex_unlock(&dev->ibss_lock);
+}
+
+void rf_2a4m1_ibss_bcn_work(struct work_struct *w)
+{
+	struct rf_2a4m1_dev *dev =
+		container_of(to_delayed_work(w), struct rf_2a4m1_dev, ibss_bcn_work);
+	u8 bcn[128];
+	size_t o = 0;
+	int ie_n;
+	u16 bi = 100;
+
+	if (!dev || dev->state == RF_2A4M1_STATE_REMOVING)
+		return;
+	mutex_lock(&dev->ibss_lock);
+	if (dev->ibss.state != RF_2A4M1_IBSS_STATE_JOINED) {
+		mutex_unlock(&dev->ibss_lock);
+		return;
+	}
+	bi = dev->ibss.beacon_int_tu ? dev->ibss.beacon_int_tu : 100;
+	dev->ibss.tsf_us += (u64)bi * 1024u;
+	rf_2a4m1_ibss_prune_peers(&dev->ibss, jiffies_to_msecs(jiffies), 30000u);
+
+	memset(bcn, 0, sizeof(bcn));
+	bcn[0] = IEEE80211_FTYPE_MGMT | IEEE80211_STYPE_BEACON;
+	eth_broadcast_addr(bcn + 4);
+	ether_addr_copy(bcn + 10, dev->ndev ? dev->ndev->dev_addr : dev->macaddr.a);
+	ether_addr_copy(bcn + 16, dev->ibss.bssid.a);
+	put_unaligned_le64(dev->ibss.tsf_us, bcn + 24);
+	put_unaligned_le16(bi, bcn + 32);
+	put_unaligned_le16(WLAN_CAPABILITY_IBSS, bcn + 34);
+	o = 36;
+	/* SSID IE */
+	bcn[o++] = WLAN_EID_SSID;
+	bcn[o++] = dev->ibss.ssid_len;
+	memcpy(bcn + o, dev->ibss.ssid, dev->ibss.ssid_len);
+	o += dev->ibss.ssid_len;
+	/* Supported Rates (1, 2, 5.5, 11, 6, 12, 24, 54 Mbps) */
+	bcn[o++] = WLAN_EID_SUPP_RATES;
+	bcn[o++] = 8;
+	bcn[o++] = 0x82; bcn[o++] = 0x84; bcn[o++] = 0x8b; bcn[o++] = 0x96;
+	bcn[o++] = 0x0c; bcn[o++] = 0x18; bcn[o++] = 0x30; bcn[o++] = 0x6c;
+	/* DS Parameter Set */
+	bcn[o++] = WLAN_EID_DS_PARAMS;
+	bcn[o++] = 1;
+	bcn[o++] = dev->ibss.channel;
+	/* IBSS Parameter Set IE (EID 6) via core ibss.c */
+	ie_n = rf_2a4m1_ibss_ie_build(bcn + o, sizeof(bcn) - o, dev->ibss.atim_window);
+	if (ie_n > 0)
+		o += (size_t)ie_n;
+	mutex_unlock(&dev->ibss_lock);
+
+	(void)rf_2a4m1_ap_mgmt_submit(dev, bcn, o, true);
+	if (READ_ONCE(dev->ibss.state) == RF_2A4M1_IBSS_STATE_JOINED &&
+	    dev->state != RF_2A4M1_STATE_REMOVING)
+		schedule_delayed_work(&dev->ibss_bcn_work,
+				      msecs_to_jiffies(max_t(u16, bi, 50)));
+}
+
+static int rf_2a4m1_cfg_join_ibss(struct wiphy *wiphy, struct net_device *ndev,
+				  struct cfg80211_ibss_params *params)
+{
+	struct rf_2a4m1_dev *dev = rf_2a4m1_from_wiphy(wiphy);
+	struct ieee80211_channel *chan;
+	rf_2a4m1_mac_addr bssid;
+	int ch, ret;
+
+	if (!dev || !ndev || !params || !params->ssid || !params->ssid_len ||
+	    params->ssid_len > RF_2A4M1_IBSS_MAX_SSID_LEN)
+		return -EINVAL;
+	if (!ndev->ieee80211_ptr ||
+	    ndev->ieee80211_ptr->iftype != NL80211_IFTYPE_ADHOC)
+		return -EOPNOTSUPP;
+	chan = params->chandef.chan;
+	if (!chan || chan->band != NL80211_BAND_2GHZ)
+		return -EINVAL;
+	ch = ieee80211_frequency_to_channel(chan->center_freq);
+	if (ch < 1 || ch > 14)
+		return -EINVAL;
+
+	rf_2a4m1_scan_stop(dev);
+	rf_2a4m1_roc_cancel_all(dev);
+	rf_2a4m1_ibss_stop(dev);
+
+	ret = rf_2a4m1_usb_rx_ensure(dev);
+	if (ret)
+		return ret;
+	ret = rf_2a4m1_do_set_channel_bw(dev, ch,
+					 params->chandef.width == NL80211_CHAN_WIDTH_40 ? 40 : 20,
+					 params->chandef.center_freq1 < params->chandef.chan->center_freq);
+	if (ret)
+		return ret;
+
+	if (params->bssid)
+		memcpy(bssid.a, params->bssid, ETH_ALEN);
+	else
+		rf_2a4m1_ibss_generate_bssid(ndev->dev_addr, &bssid);
+
+	mutex_lock(&dev->ibss_lock);
+	if (rf_2a4m1_ibss_join(&dev->ibss, params->ssid, (u8)params->ssid_len,
+			       &bssid, (u8)ch,
+			       params->beacon_interval ? (u16)params->beacon_interval : 100u,
+			       0) != RF_2A4M1_S8021X_OK) {
+		mutex_unlock(&dev->ibss_lock);
+		return -EINVAL;
+	}
+	rf_2a4m1_usb_set_bssid(dev, dev->ibss.bssid.a);
+	mutex_unlock(&dev->ibss_lock);
+
+	netif_carrier_on(ndev);
+	netif_wake_queue(ndev);
+	cfg80211_ibss_joined(ndev, bssid.a, chan, GFP_KERNEL);
+	schedule_delayed_work(&dev->ibss_bcn_work, msecs_to_jiffies(20));
+	return 0;
+}
+
+static int rf_2a4m1_cfg_leave_ibss(struct wiphy *wiphy, struct net_device *ndev)
+{
+	struct rf_2a4m1_dev *dev = rf_2a4m1_from_wiphy(wiphy);
+
+	(void)ndev;
+	if (!dev)
+		return -EINVAL;
+	rf_2a4m1_ibss_stop(dev);
+	return 0;
+}
+
 static const struct cfg80211_ops rf_2a4m1_cfg80211_ops = {
+#ifdef CONFIG_PM
+	.suspend		= rf_2a4m1_cfg_suspend,
+	.resume			= rf_2a4m1_cfg_resume,
+	.set_wakeup		= rf_2a4m1_cfg_set_wakeup,
+#endif
 	.scan			= rf_2a4m1_cfg_scan,
 	.connect		= rf_2a4m1_cfg_connect,
 	.disconnect		= rf_2a4m1_cfg_disconnect,
@@ -3819,6 +4540,11 @@ static const struct cfg80211_ops rf_2a4m1_cfg80211_ops = {
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 11, 0)
 	.set_sar_specs		= rf_2a4m1_cfg_set_sar_specs,
 #endif
+	.sched_scan_start	= rf_2a4m1_cfg_sched_scan_start,
+	.sched_scan_stop	= rf_2a4m1_cfg_sched_scan_stop,
+	.tdls_mgmt		= rf_2a4m1_cfg_tdls_mgmt,
+	.join_ibss		= rf_2a4m1_cfg_join_ibss,
+	.leave_ibss		= rf_2a4m1_cfg_leave_ibss,
 };
 
 /* ================================================================== */
@@ -3849,6 +4575,7 @@ static void rf_2a4m1_reg_sync_limits(struct rf_2a4m1_dev *dev)
 	sband = dev->wiphy->bands[NL80211_BAND_2GHZ];
 	if (!sband)
 		return;
+	mutex_lock(&dev->txpwr_lock);
 	for (i = 0; i < sband->n_channels; i++) {
 		int ch = sband->channels[i].hw_value;
 		int pwr = sband->channels[i].max_reg_power;
@@ -3862,6 +4589,8 @@ static void rf_2a4m1_reg_sync_limits(struct rf_2a4m1_dev *dev)
 		dev->reg_pwr_dbm[ch - 1] = (u8)pwr;
 		rf_2a4m1_txpwr_set_reg_chan(&dev->txpwr, (u8)ch, pwr * 4);
 	}
+	rf_2a4m1_usb_apply_tx_power_locked(dev);
+	mutex_unlock(&dev->txpwr_lock);
 }
 
 static void rf_2a4m1_reg_notifier(struct wiphy *wiphy,
@@ -3899,7 +4628,8 @@ struct wiphy *rf_2a4m1_wiphy_alloc(struct device *parent)
 	set_wiphy_dev(wiphy, parent);
 	wiphy->interface_modes = BIT(NL80211_IFTYPE_STATION) |
 				 BIT(NL80211_IFTYPE_AP) |
-				 BIT(NL80211_IFTYPE_MONITOR);
+				 BIT(NL80211_IFTYPE_MONITOR) |
+				 BIT(NL80211_IFTYPE_ADHOC);
 	wiphy->bands[NL80211_BAND_2GHZ] = &rf_2a4m1_band_2ghz;
 	wiphy->cipher_suites = rf_2a4m1_cipher_suites;
 	wiphy->n_cipher_suites = ARRAY_SIZE(rf_2a4m1_cipher_suites);
@@ -3922,11 +4652,22 @@ struct wiphy *rf_2a4m1_wiphy_alloc(struct device *parent)
 	wiphy->max_remain_on_channel_duration = 5000;
 	wiphy->available_antennas_tx = 1;
 	wiphy->available_antennas_rx = 1;
+	wiphy->max_sched_scan_reqs = 1;
+	wiphy->max_sched_scan_ssids = RF_2A4M1_PNO_MAX_MATCHSETS;
+	wiphy->max_match_sets = RF_2A4M1_PNO_MAX_MATCHSETS;
+	wiphy->max_sched_scan_plans = RF_2A4M1_PNO_MAX_PLANS;
+	wiphy->max_sched_scan_plan_interval = 3600;
+	wiphy->max_sched_scan_plan_iterations = 100;
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 11, 0)
 	wiphy->sar_capa = &rf_2a4m1_sar_capa;
 #endif
+#ifdef CONFIG_PM
+	wiphy->wowlan = &rf_2a4m1_wowlan_support;
+#endif
 	wiphy->flags |= WIPHY_FLAG_HAS_CHANNEL_SWITCH |
-			WIPHY_FLAG_HAS_REMAIN_ON_CHANNEL;
+			WIPHY_FLAG_HAS_REMAIN_ON_CHANNEL |
+			WIPHY_FLAG_SUPPORTS_TDLS |
+			WIPHY_FLAG_4ADDR_STATION;
 	/*
 	 * hostapd 2.10, with no device AP SME, sets use_monitor unless the
 	 * wiphy advertises both NL80211_CMD_PROBE_CLIENT (.probe_client) and
@@ -4027,9 +4768,6 @@ int rf_2a4m1_cfg80211_register(struct rf_2a4m1_dev *dev)
 	}
 	rf_2a4m1_set_ndev_dev(ndev, dev);
 	dev->ndev = ndev;
-	rf_2a4m1_cqm_init(&dev->cqm);
-	rf_2a4m1_txpwr_init(&dev->txpwr, 0, 20 * 4, 20 * 4);
-	dev->tx_mcs_mask = 0xffu;
 
 	dev->wdev.wiphy = dev->wiphy;
 	dev->wdev.netdev = ndev;
@@ -4065,6 +4803,12 @@ void rf_2a4m1_cfg80211_unregister(struct rf_2a4m1_dev *dev)
 	/* Complete any in-flight scan before wiphy_unregister (cfg80211 warns on
 	 * a scan still pending at unregister time). */
 	rf_2a4m1_scan_stop(dev);
+	rf_2a4m1_roc_cancel_all(dev);
+	rf_2a4m1_pno_cancel_all(dev, false);
+	rf_2a4m1_ibss_stop(dev);
+	spin_lock_bh(&dev->wow_lock);
+	rf_2a4m1_fw_wow_pat_disarm(&dev->wow);
+	spin_unlock_bh(&dev->wow_lock);
 	rf_2a4m1_usb_stat_stop(dev);
 	if (dev->ndev)
 		unregister_netdev(dev->ndev);

@@ -20,6 +20,10 @@
 #define RF_2A4M1_MH_SEQ    22
 
 /* file-local forward declarations */
+static bool rf_2a4m1_fw_wow_is_magic_pkt(const uint8_t *eth, size_t eth_len,
+                                const uint8_t mac[6]);
+static bool rf_2a4m1_fw_wow_match_pattern(const struct rf_2a4m1_fw_wow_pattern *p,
+                                 const uint8_t *eth, size_t eth_len);
 static size_t rf_2a4m1_put_bss_body(uint8_t *b, size_t cap, uint64_t timestamp, uint16_t beacon_int,
                            uint16_t cap_info, const uint8_t *ssid, uint8_t ssid_len,
                            uint8_t channel, const uint8_t *rates, uint8_t n_rates,
@@ -27,6 +31,8 @@ static size_t rf_2a4m1_put_bss_body(uint8_t *b, size_t cap, uint64_t timestamp, 
 static void rf_2a4m1_emit_one_rule(uint8_t *r, uint8_t action, uint16_t offset,
 			  const uint8_t *mask_bits, uint32_t mask_bytes,
 			  const uint8_t *pattern, uint32_t pat_len);
+static void rf_2a4m1_fw_wow_record(struct rf_2a4m1_fw_wow_pat_ctx *ctx, uint32_t trig,
+                          int16_t pat_idx, struct rf_2a4m1_fw_wow_wakeup *out);
 static void rf_2a4m1_fwc_wr_le16(uint8_t *p, uint16_t v);
 static void rf_2a4m1_fwc_wr_le32(uint8_t *p, uint32_t v);
 static void rf_2a4m1_slot_remove_at(struct rf_2a4m1_core_timer_table *t, uint32_t idx);
@@ -517,6 +523,73 @@ bool rf_2a4m1_mgmt_parse_beacon(const uint8_t *body, uint16_t blen, struct rf_2a
 	return true;
 }
 
+static const uint8_t RF_2A4M1_LLC_SNAP_HDR[6] = { 0xaa, 0xaa, 0x03, 0x00, 0x00, 0x00 };
+
+int rf_2a4m1_wds_hdr_build(uint8_t *out, size_t cap, const struct rf_2a4m1_wds_hdr *h)
+{
+	size_t hlen;
+	uint16_t fc;
+
+	if (!out || !h)
+		return -1;
+	hlen = h->has_qos ? RF_2A4M1_WDS_QOS_HDR_LEN : RF_2A4M1_WDS_HDR_LEN;
+	if (cap < hlen)
+		return -1;
+
+	fc = (uint16_t)(h->fc | RF_2A4M1_WDS_FC_TYPE_DATA | RF_2A4M1_WDS_FC_TODS | RF_2A4M1_WDS_FC_FROMDS);
+	if (h->has_qos)
+		fc |= RF_2A4M1_WDS_FC_SUBTYPE_QOS;
+
+	rf_2a4m1_put_le16(out + 0, fc);
+	rf_2a4m1_put_le16(out + 2, h->duration);
+	rf_2a4m1_copy_mem(out + 4,  h->ra.a, RF_2A4M1_ETH_ALEN);
+	rf_2a4m1_copy_mem(out + 10, h->ta.a, RF_2A4M1_ETH_ALEN);
+	rf_2a4m1_copy_mem(out + 16, h->da.a, RF_2A4M1_ETH_ALEN);
+	rf_2a4m1_put_le16(out + 22, h->seq_ctl);
+	rf_2a4m1_copy_mem(out + 24, h->sa.a, RF_2A4M1_ETH_ALEN);
+	if (h->has_qos)
+		rf_2a4m1_put_le16(out + 30, h->qos_ctl);
+	return (int)hlen;
+}
+
+int rf_2a4m1_wds_encap_eth(const uint8_t *eth, size_t eth_len,
+		  const rf_2a4m1_mac_addr *ra, const rf_2a4m1_mac_addr *ta,
+		  uint16_t seq_ctl, bool use_qos, uint16_t qos_ctl,
+		  uint8_t *out, size_t cap)
+{
+	struct rf_2a4m1_wds_hdr h;
+	size_t payload_len;
+	size_t total;
+	int hlen;
+
+	if (!eth || !ra || !ta || !out || eth_len < RF_2A4M1_WDS_ETH_HDR_LEN)
+		return -1;
+	payload_len = eth_len - RF_2A4M1_WDS_ETH_HDR_LEN;
+	total = (use_qos ? RF_2A4M1_WDS_QOS_HDR_LEN : RF_2A4M1_WDS_HDR_LEN) + RF_2A4M1_WDS_LLC_SNAP_LEN + payload_len;
+	if (cap < total)
+		return -1;
+
+	rf_2a4m1_zero_mem(&h, sizeof(h));
+	h.fc = RF_2A4M1_WDS_FC_TYPE_DATA | RF_2A4M1_WDS_FC_TODS | RF_2A4M1_WDS_FC_FROMDS;
+	h.ra = *ra;
+	h.ta = *ta;
+	rf_2a4m1_copy_mem(h.da.a, eth + 0, RF_2A4M1_ETH_ALEN);
+	rf_2a4m1_copy_mem(h.sa.a, eth + 6, RF_2A4M1_ETH_ALEN);
+	h.seq_ctl = seq_ctl;
+	h.has_qos = use_qos ? 1u : 0u;
+	h.qos_ctl = qos_ctl;
+
+	hlen = rf_2a4m1_wds_hdr_build(out, cap, &h);
+	if (hlen < 0)
+		return -1;
+	rf_2a4m1_copy_mem(out + hlen, RF_2A4M1_LLC_SNAP_HDR, sizeof(RF_2A4M1_LLC_SNAP_HDR));
+	out[hlen + 6] = eth[12];
+	out[hlen + 7] = eth[13];
+	if (payload_len > 0u)
+		rf_2a4m1_copy_mem(out + hlen + RF_2A4M1_WDS_LLC_SNAP_LEN, eth + RF_2A4M1_WDS_ETH_HDR_LEN, payload_len);
+	return (int)total;
+}
+
 void rf_2a4m1_core_timer_table_init(struct rf_2a4m1_core_timer_table *t)
 {
 	if (!t)
@@ -852,5 +925,191 @@ uint32_t rf_2a4m1_fw_mod_crc32(const uint8_t *p, uint32_t n)
 			c = (c >> 1) ^ (0xEDB88320u & (uint32_t)(-(int32_t)(c & 1u)));
 	}
 	return c ^ 0xffffffffu;
+}
+
+void rf_2a4m1_fw_wow_pat_init(struct rf_2a4m1_fw_wow_pat_ctx *ctx, const uint8_t our_mac[6])
+{
+	if (!ctx)
+		return;
+	memset(ctx, 0, sizeof(*ctx));
+	if (our_mac)
+		memcpy(ctx->our_mac, our_mac, 6u);
+	ctx->last_wakeup.pattern_idx = -1;
+}
+
+void rf_2a4m1_fw_wow_pat_arm(struct rf_2a4m1_fw_wow_pat_ctx *ctx, uint32_t triggers)
+{
+	if (!ctx)
+		return;
+	ctx->triggers = triggers;
+	ctx->armed = true;
+	ctx->last_wakeup.trigger = 0u;
+	ctx->last_wakeup.pattern_idx = -1;
+}
+
+void rf_2a4m1_fw_wow_pat_disarm(struct rf_2a4m1_fw_wow_pat_ctx *ctx)
+{
+	if (!ctx)
+		return;
+	ctx->armed = false;
+}
+
+int rf_2a4m1_fw_wow_pat_add(struct rf_2a4m1_fw_wow_pat_ctx *ctx,
+                   const uint8_t *pattern, const uint8_t *mask,
+                   size_t len, uint16_t pkt_offset)
+{
+	struct rf_2a4m1_fw_wow_pattern *p;
+	size_t mask_len;
+	int idx;
+
+	if (!ctx || !pattern || !mask || len == 0u || len > RF_2A4M1_FW_WOW_MAX_PAT_LEN)
+		return -1;
+	if (ctx->n_patterns >= RF_2A4M1_FW_WOW_MAX_PATTERNS)
+		return -1;
+
+	idx = (int)ctx->n_patterns++;
+	p = &ctx->patterns[idx];
+	memset(p, 0, sizeof(*p));
+	memcpy(p->pattern, pattern, len);
+	mask_len = (len + 7u) / 8u;
+	memcpy(p->mask, mask, mask_len);
+	p->len = (uint16_t)len;
+	p->pkt_offset = pkt_offset;
+	p->valid = true;
+	return idx;
+}
+
+static bool rf_2a4m1_fw_wow_is_magic_pkt(const uint8_t *eth, size_t eth_len,
+                                const uint8_t mac[6])
+{
+	/* Magic Packet = 6x 0xFF followed by 16x our_mac (102 bytes total). */
+	size_t i, r, b;
+
+	if (eth_len < 14u + 102u)
+		return false;
+
+	for (i = 14u; i + 102u <= eth_len; i++) {
+		bool sync_ok = true;
+
+		for (b = 0; b < 6u; b++) {
+			if (eth[i + b] != 0xffu) {
+				sync_ok = false;
+				break;
+			}
+		}
+		if (!sync_ok)
+			continue;
+
+		bool mac_ok = true;
+		for (r = 0; r < 16u && mac_ok; r++) {
+			const uint8_t *p = eth + i + 6u + r * 6u;
+			for (b = 0; b < 6u; b++) {
+				if (p[b] != mac[b]) {
+					mac_ok = false;
+					break;
+				}
+			}
+		}
+		if (mac_ok)
+			return true;
+	}
+	return false;
+}
+
+static bool rf_2a4m1_fw_wow_match_pattern(const struct rf_2a4m1_fw_wow_pattern *p,
+                                 const uint8_t *eth, size_t eth_len)
+{
+	size_t i;
+
+	if (!p->valid || p->len == 0u)
+		return false;
+	if ((size_t)p->pkt_offset + (size_t)p->len > eth_len)
+		return false;
+
+	for (i = 0; i < (size_t)p->len; i++) {
+		if ((p->mask[i >> 3] & (uint8_t)(1u << (i & 7u))) != 0u) {
+			if (eth[(size_t)p->pkt_offset + i] != p->pattern[i])
+				return false;
+		}
+	}
+	return true;
+}
+
+static void rf_2a4m1_fw_wow_record(struct rf_2a4m1_fw_wow_pat_ctx *ctx, uint32_t trig,
+                          int16_t pat_idx, struct rf_2a4m1_fw_wow_wakeup *out)
+{
+	ctx->last_wakeup.trigger = trig;
+	ctx->last_wakeup.pattern_idx = pat_idx;
+	ctx->wakeups_fired++;
+	if (out)
+		*out = ctx->last_wakeup;
+}
+
+bool rf_2a4m1_fw_wow_pat_eval_eth(struct rf_2a4m1_fw_wow_pat_ctx *ctx,
+                         const uint8_t *eth, size_t eth_len,
+                         struct rf_2a4m1_fw_wow_wakeup *out)
+{
+	uint16_t ethertype;
+	uint8_t i;
+
+	if (!ctx || !ctx->armed || !eth || eth_len < 14u)
+		return false;
+
+	ethertype = (uint16_t)(((uint16_t)eth[12] << 8) | eth[13]);
+
+	/* 1. EAPOL checks (0x888e): EAP-Identity-Request and 4-Way Handshake. */
+	if (ethertype == 0x888eu && eth_len >= 18u) {
+		uint8_t eapol_type = eth[15];
+
+		/* EAPOL-Packet (0) + EAP Code=Request (1) + Type=Identity (1). */
+		if ((ctx->triggers & RF_2A4M1_FW_WOW_TRIG_EAP_IDENT_REQ) != 0u &&
+		    eapol_type == 0u && eth_len >= 23u &&
+		    eth[18] == 1u && eth[22] == 1u) {
+			rf_2a4m1_fw_wow_record(ctx, RF_2A4M1_FW_WOW_TRIG_EAP_IDENT_REQ, -1, out);
+			return true;
+		}
+		/* EAPOL-Key (3). */
+		if ((ctx->triggers & RF_2A4M1_FW_WOW_TRIG_4WAY_HANDSHAKE) != 0u &&
+		    eapol_type == 3u) {
+			rf_2a4m1_fw_wow_record(ctx, RF_2A4M1_FW_WOW_TRIG_4WAY_HANDSHAKE, -1, out);
+			return true;
+		}
+	}
+
+	/* 2. Magic Packet check. */
+	if ((ctx->triggers & RF_2A4M1_FW_WOW_TRIG_MAGIC_PKT) != 0u &&
+	    rf_2a4m1_fw_wow_is_magic_pkt(eth, eth_len, ctx->our_mac)) {
+		rf_2a4m1_fw_wow_record(ctx, RF_2A4M1_FW_WOW_TRIG_MAGIC_PKT, -1, out);
+		return true;
+	}
+
+	/* 3. Masked byte patterns (first match wins, matching nl80211). */
+	if ((ctx->triggers & RF_2A4M1_FW_WOW_TRIG_PATTERNS) != 0u) {
+		for (i = 0; i < ctx->n_patterns; i++) {
+			if (rf_2a4m1_fw_wow_match_pattern(&ctx->patterns[i], eth, eth_len)) {
+				rf_2a4m1_fw_wow_record(ctx, RF_2A4M1_FW_WOW_TRIG_PATTERNS, (int16_t)i, out);
+				return true;
+			}
+		}
+	}
+
+	ctx->pkts_suppressed++;
+	return false;
+}
+
+bool rf_2a4m1_fw_wow_pat_eval_event(struct rf_2a4m1_fw_wow_pat_ctx *ctx, uint32_t event_trig,
+                           struct rf_2a4m1_fw_wow_wakeup *out)
+{
+	const uint32_t valid_events = RF_2A4M1_FW_WOW_TRIG_DISCONNECT |
+	                              RF_2A4M1_FW_WOW_TRIG_GTK_REKEY_FAIL |
+	                              RF_2A4M1_FW_WOW_TRIG_NET_DETECT |
+	                              RF_2A4M1_FW_WOW_TRIG_ARP_FAIL;
+
+	if (!ctx || !ctx->armed || (event_trig & valid_events) == 0u)
+		return false;
+	if ((ctx->triggers & event_trig) == 0u)
+		return false;
+	rf_2a4m1_fw_wow_record(ctx, event_trig, -1, out);
+	return true;
 }
 

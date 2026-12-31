@@ -150,6 +150,17 @@ void rf_2a4m1_plat_crit_exit(void);
 #define RF_2A4M1_FW_WOW_CFG_REPLAY_OFF      40u
 #define RF_2A4M1_FW_WOW_CONFIG_WIRE_LEN     48u
 #define RF_2A4M1_FW_WOW_CONFIG_WIRE_WPA3R3_LEN 96u
+#define FW_WOW_MASK_BYTES    ((RF_2A4M1_FW_WOW_MAX_PAT_LEN + 7u) / 8u)
+#define RF_2A4M1_FW_WOW_MAX_PATTERNS  8u
+#define RF_2A4M1_FW_WOW_MAX_PAT_LEN   128u
+#define RF_2A4M1_FW_WOW_TRIG_4WAY_HANDSHAKE  (1u << 5)
+#define RF_2A4M1_FW_WOW_TRIG_ARP_FAIL        (1u << 7)
+#define RF_2A4M1_FW_WOW_TRIG_DISCONNECT      (1u << 0)
+#define RF_2A4M1_FW_WOW_TRIG_EAP_IDENT_REQ   (1u << 4)
+#define RF_2A4M1_FW_WOW_TRIG_GTK_REKEY_FAIL  (1u << 3)
+#define RF_2A4M1_FW_WOW_TRIG_MAGIC_PKT       (1u << 1)
+#define RF_2A4M1_FW_WOW_TRIG_NET_DETECT      (1u << 6)
+#define RF_2A4M1_FW_WOW_TRIG_PATTERNS        (1u << 2)
 #define GCMP128_TK_LEN  16
 #define GCMP256_TK_LEN  32
 #define GCMP_HDR_LEN    8
@@ -169,6 +180,10 @@ void rf_2a4m1_plat_crit_exit(void);
 #define HT_RA_MAX_RUNGS 16u
 #define HT_SEC_CHAN_ABOVE          1
 #define HT_SEC_CHAN_BELOW          3
+#define RF_2A4M1_IBSS_MAX_PEERS         16u
+#define RF_2A4M1_IBSS_MAX_SSID_LEN      32u
+#define RF_2A4M1_IBSS_PARAMS_EID        6u
+#define RF_2A4M1_IBSS_PARAMS_IE_LEN     2u
 #define RF_2A4M1_MGMT_HDR_LEN 24
 #define RF_2A4M1_MGMT_HTC_LEN  4
 #define RF_2A4M1_MGMT_SSID_MAX 32
@@ -304,6 +319,10 @@ void rf_2a4m1_plat_crit_exit(void);
 #define PMKSA_CACHE_MAX		16u
 #define PMKSA_PMKID_LEN		16u
 #define PMKSA_PMK_MAX_LEN	48u
+#define RF_2A4M1_PNO_MAX_MATCHSETS  16u
+#define RF_2A4M1_PNO_MAX_PLANS      8u
+#define RF_2A4M1_PNO_MAX_RESULTS    32u
+#define RF_2A4M1_PNO_MAX_SSID_LEN   32u
 #define RF_2A4M1_PN_REPLAY_NONQOS 16
 #define RF_2A4M1_PN_REPLAY_PN_MAX 0xffffffffffffULL
 #define RF_2A4M1_PN_REPLAY_TIDS   17
@@ -425,6 +444,16 @@ void rf_2a4m1_plat_crit_exit(void);
 #define RF_2A4M1_TXPWR_2G_CH_MAX       14u
 #define RF_2A4M1_TXPWR_5G_SUBBANDS     4u
 #define RF_2A4M1_TXPWR_QDBM(dbm)       ((int32_t)(dbm) * 4)
+#define RF_2A4M1_WDS_ETH_HDR_LEN        14u
+#define RF_2A4M1_WDS_FC_FROMDS          0x0200u
+#define RF_2A4M1_WDS_FC_SUBTYPE_QOS     0x0080u
+#define RF_2A4M1_WDS_FC_TODS            0x0100u
+#define RF_2A4M1_WDS_FC_TYPE_DATA       0x0008u
+#define WDS_FDB_SIZE           32u
+#define RF_2A4M1_WDS_HDR_LEN            30u
+#define RF_2A4M1_WDS_LLC_SNAP_LEN       8u
+#define WDS_MAX_PEERS          16u
+#define RF_2A4M1_WDS_QOS_HDR_LEN        32u
 #define WLAN_ACTION_BLOCK_ACK    3
 #define RF_2A4M1_WLAN_ACTION_CAT_QOS       1
 #define RF_2A4M1_WLAN_AUTH_OPEN       0
@@ -518,6 +547,9 @@ struct rf_2a4m1_fw_mod_info;
 struct rf_2a4m1_fw_mod_slot;
 struct rf_2a4m1_fw_rule;
 struct rf_2a4m1_fw_rule_table;
+struct rf_2a4m1_fw_wow_pat_ctx;
+struct rf_2a4m1_fw_wow_pattern;
+struct rf_2a4m1_fw_wow_wakeup;
 struct rf_2a4m1_gcmp_replay;
 struct rf_2a4m1_hal;
 struct rf_2a4m1_hal_caps;
@@ -532,6 +564,8 @@ struct rf_2a4m1_ht_oper;
 struct rf_2a4m1_ht_ra;
 struct rf_2a4m1_ht_ra_cfg;
 struct rf_2a4m1_ht_rc;
+struct rf_2a4m1_ibss_peer;
+struct rf_2a4m1_ibss_state;
 struct rf_2a4m1_ie_reader;
 struct rf_2a4m1_ie_writer;
 struct rf_2a4m1_key;
@@ -545,10 +579,17 @@ struct rf_2a4m1_pmf_sa_query;
 struct rf_2a4m1_pmksa_cache;
 struct rf_2a4m1_pmksa_entry;
 struct rf_2a4m1_pn_replay;
+struct rf_2a4m1_pno_ctx;
+struct rf_2a4m1_pno_matchset;
+struct rf_2a4m1_pno_plan;
+struct rf_2a4m1_pno_result;
+struct rf_2a4m1_pno_roam_cand;
 struct rf_2a4m1_qos_admission;
 struct rf_2a4m1_qos_ctrl;
 struct rf_2a4m1_rd;
 struct rf_2a4m1_reorder_buf;
+struct rf_2a4m1_rf_freq_cal;
+struct rf_2a4m1_rf_tssi_loop;
 struct rf_2a4m1_ric_descriptor;
 struct rf_2a4m1_ric_rde;
 struct rf_2a4m1_ric_request;
@@ -591,6 +632,10 @@ struct rf_2a4m1_ts_info;
 struct rf_2a4m1_tspec;
 struct rf_2a4m1_tx_params;
 struct rf_2a4m1_txpwr_ctx;
+struct rf_2a4m1_wds_fdb_entry;
+struct rf_2a4m1_wds_hdr;
+struct rf_2a4m1_wds_peer;
+struct rf_2a4m1_wds_table;
 struct rf_2a4m1_wnm_gtk;
 struct rf_2a4m1_wnm_sleep_ap;
 struct rf_2a4m1_wnm_sleep_elem;
@@ -1227,6 +1272,146 @@ struct rf_2a4m1_txpwr_ctx {
 
 	 
 	int32_t thermal_backoff_qdbm;
+};
+struct rf_2a4m1_pno_matchset {
+	uint8_t  ssid[RF_2A4M1_PNO_MAX_SSID_LEN];
+	uint8_t  ssid_len;
+	bool     has_rssi_thold;
+	int32_t  rssi_thold_dbm;
+};
+struct rf_2a4m1_pno_plan {
+	uint32_t interval_ms;
+	uint32_t iterations;  
+};
+struct rf_2a4m1_pno_result {
+	uint8_t  bssid[6];
+	uint8_t  ssid[RF_2A4M1_PNO_MAX_SSID_LEN];
+	uint8_t  ssid_len;
+	uint8_t  channel;
+	int32_t  rssi_dbm;
+	bool     valid;
+};
+struct rf_2a4m1_pno_ctx {
+	bool                 active;
+	uint64_t             reqid;
+	int32_t              min_rssi_dbm;
+	bool                 has_min_rssi;
+
+	struct rf_2a4m1_pno_matchset  matchsets[RF_2A4M1_PNO_MAX_MATCHSETS];
+	uint8_t              n_matchsets;
+
+	struct rf_2a4m1_pno_plan      plans[RF_2A4M1_PNO_MAX_PLANS];
+	uint8_t              n_plans;
+	uint8_t              cur_plan;
+	uint32_t             cur_iter;
+
+	struct rf_2a4m1_pno_result    results[RF_2A4M1_PNO_MAX_RESULTS];
+	uint8_t              n_results;
+	uint32_t             scans_run;
+	uint32_t             matches_found;
+};
+struct rf_2a4m1_pno_roam_cand {
+	int32_t  rssi_dbm;        
+	uint16_t freq_mhz;        
+	uint16_t bw_mhz;          
+	uint8_t  chan_util_pct;   
+	bool     has_ft;          
+	bool     has_sae;         
+};
+enum rf_2a4m1_ibss_fsm_state {
+	RF_2A4M1_IBSS_STATE_IDLE   = 0,
+	RF_2A4M1_IBSS_STATE_JOINED = 1,
+};
+struct rf_2a4m1_ibss_peer {
+	uint8_t  in_use;
+	rf_2a4m1_mac_addr mac;
+	int8_t   rssi_dbm;
+	uint32_t last_seen_ms;
+};
+struct rf_2a4m1_ibss_state {
+	uint8_t          state;          
+	uint8_t          ssid[RF_2A4M1_IBSS_MAX_SSID_LEN];
+	uint8_t          ssid_len;
+	rf_2a4m1_mac_addr         bssid;
+	uint8_t          channel;
+	uint16_t         beacon_int_tu;
+	uint16_t         atim_window;
+	uint64_t         tsf_us;
+	uint32_t         merge_count;
+	struct rf_2a4m1_ibss_peer peers[RF_2A4M1_IBSS_MAX_PEERS];
+};
+struct rf_2a4m1_rf_freq_cal {
+	int32_t  cap_code;         
+	int32_t  cap_min;          
+	int32_t  cap_max;          
+	int32_t  deadband;         
+	int32_t  max_step;         
+	int32_t  foff_sum;         
+	uint16_t foff_count;
+	uint16_t min_samples;      
+	uint32_t updates_applied;
+};
+struct rf_2a4m1_rf_tssi_loop {
+	int32_t  ref_tssi;         
+	int32_t  slope_q8;         
+	int32_t  comp_qdbm;        
+	int32_t  comp_min_qdbm;    
+	int32_t  comp_max_qdbm;    
+	int32_t  step_max_qdbm;    
+	int32_t  ewma_tssi_q3;     
+	bool     tssi_valid;
+	int32_t  temp_ref;         
+	int32_t  temp_last;        
+	uint32_t ticks;
+};
+struct rf_2a4m1_wds_hdr {
+	uint16_t fc;
+	uint16_t duration;
+	rf_2a4m1_mac_addr ra;         
+	rf_2a4m1_mac_addr ta;         
+	rf_2a4m1_mac_addr da;         
+	uint16_t seq_ctl;
+	rf_2a4m1_mac_addr sa;         
+	uint8_t  has_qos;
+	uint16_t qos_ctl;
+};
+struct rf_2a4m1_wds_peer {
+	uint8_t  in_use;
+	rf_2a4m1_mac_addr mac;
+	uint32_t tx_frames;
+	uint32_t rx_frames;
+	uint32_t last_seen_ms;
+};
+struct rf_2a4m1_wds_fdb_entry {
+	uint8_t  in_use;
+	rf_2a4m1_mac_addr client_mac;
+	uint8_t  peer_idx;   
+	uint32_t last_seen_ms;
+};
+struct rf_2a4m1_wds_table {
+	struct rf_2a4m1_wds_peer      peers[WDS_MAX_PEERS];
+	struct rf_2a4m1_wds_fdb_entry fdb[WDS_FDB_SIZE];
+};
+struct rf_2a4m1_fw_wow_pattern {
+	uint8_t  pattern[RF_2A4M1_FW_WOW_MAX_PAT_LEN];
+	uint8_t  mask[FW_WOW_MASK_BYTES];  
+	uint16_t len;
+	uint16_t pkt_offset;
+	bool     valid;
+};
+struct rf_2a4m1_fw_wow_wakeup {
+	uint32_t trigger;        
+	int16_t  pattern_idx;    
+};
+struct rf_2a4m1_fw_wow_pat_ctx {
+	bool                  armed;
+	uint32_t              triggers;
+	uint8_t               our_mac[6];
+	struct rf_2a4m1_fw_wow_pattern patterns[RF_2A4M1_FW_WOW_MAX_PATTERNS];
+	uint8_t               n_patterns;
+	struct rf_2a4m1_fw_wow_wakeup  last_wakeup;
+	uint32_t              wakeups_fired;
+	uint32_t              pkts_suppressed;
 };
 struct rf_2a4m1_tdls_link_id {
 	rf_2a4m1_mac_addr bssid;
@@ -2245,6 +2430,7 @@ size_t rf_2a4m1_ccmp_encrypt(uint8_t *out, size_t out_cap,
                     const uint8_t *hdr, size_t hdr_len,
                     const uint8_t *payload, size_t payload_len,
                     const uint8_t tk[16], uint8_t key_id, uint64_t pn);
+void rf_2a4m1_copy_mem(uint8_t *dst, const uint8_t *src, size_t n);
 int rf_2a4m1_core_timer_arm(struct rf_2a4m1_core_timer_table *t, uint32_t id,
 		   uint64_t deadline_ms, core_timer_cb_t cb, void *ctx);
 int rf_2a4m1_core_timer_arm_in(struct rf_2a4m1_core_timer_table *t, uint32_t id,
@@ -2335,6 +2521,17 @@ int rf_2a4m1_fw_ctrl_wowlan_to_rule(uint8_t action, uint16_t offset,
 int rf_2a4m1_fw_ctrl_wowlan_to_ruleset(uint8_t action, const struct rf_2a4m1_fw_ctrl_wow_pat *pats, uint32_t n,
 			      uint16_t rule_set_id, uint8_t *out, uint32_t out_max, uint32_t *out_len);
 uint32_t rf_2a4m1_fw_mod_crc32(const uint8_t *p, uint32_t n);
+int rf_2a4m1_fw_wow_pat_add(struct rf_2a4m1_fw_wow_pat_ctx *ctx,
+                   const uint8_t *pattern, const uint8_t *mask,
+                   size_t len, uint16_t pkt_offset);
+void rf_2a4m1_fw_wow_pat_arm(struct rf_2a4m1_fw_wow_pat_ctx *ctx, uint32_t triggers);
+void rf_2a4m1_fw_wow_pat_disarm(struct rf_2a4m1_fw_wow_pat_ctx *ctx);
+bool rf_2a4m1_fw_wow_pat_eval_eth(struct rf_2a4m1_fw_wow_pat_ctx *ctx,
+                         const uint8_t *eth, size_t eth_len,
+                         struct rf_2a4m1_fw_wow_wakeup *out);
+bool rf_2a4m1_fw_wow_pat_eval_event(struct rf_2a4m1_fw_wow_pat_ctx *ctx, uint32_t event_trig,
+                           struct rf_2a4m1_fw_wow_wakeup *out);
+void rf_2a4m1_fw_wow_pat_init(struct rf_2a4m1_fw_wow_pat_ctx *ctx, const uint8_t our_mac[6]);
 int rf_2a4m1_gcm256_decrypt(const uint8_t rf_2a4m1_key[32], const uint8_t iv[12],
                    const uint8_t *aad, size_t aad_len,
                    const uint8_t *ct, size_t ct_len,
@@ -2390,6 +2587,21 @@ size_t rf_2a4m1_ht_oper_build(uint8_t *out, size_t cap, const struct rf_2a4m1_ht
 bool rf_2a4m1_ht_oper_parse(const uint8_t *body, uint8_t dlen, struct rf_2a4m1_ht_oper *out);
 void rf_2a4m1_ht_rc_init(struct rf_2a4m1_ht_rc *rc, uint8_t max_mcs);
 uint8_t rf_2a4m1_ht_rc_update(struct rf_2a4m1_ht_rc *rc, bool acked);
+void rf_2a4m1_ibss_generate_bssid(const uint8_t seed[RF_2A4M1_ETH_ALEN], rf_2a4m1_mac_addr *bssid_out);
+int rf_2a4m1_ibss_ie_build(uint8_t *out, size_t cap, uint16_t atim_window);
+void rf_2a4m1_ibss_init(struct rf_2a4m1_ibss_state *st);
+rf_2a4m1_s8021x_status rf_2a4m1_ibss_join(struct rf_2a4m1_ibss_state *st,
+			const uint8_t *ssid, uint8_t ssid_len,
+			const rf_2a4m1_mac_addr *bssid, uint8_t channel,
+			uint16_t beacon_int_tu, uint16_t atim_window);
+void rf_2a4m1_ibss_leave(struct rf_2a4m1_ibss_state *st);
+rf_2a4m1_s8021x_status rf_2a4m1_ibss_on_beacon(struct rf_2a4m1_ibss_state *st,
+			     const rf_2a4m1_mac_addr *peer_mac,
+			     const rf_2a4m1_mac_addr *peer_bssid,
+			     const uint8_t *ssid, uint8_t ssid_len,
+			     uint64_t peer_tsf_us, int8_t rssi_dbm,
+			     uint32_t now_ms, bool *merged_out);
+uint8_t rf_2a4m1_ibss_prune_peers(struct rf_2a4m1_ibss_state *st, uint32_t now_ms, uint32_t timeout_ms);
 bool rf_2a4m1_ie_read_next(struct rf_2a4m1_ie_reader *r, uint8_t *id, const uint8_t **data, uint8_t *dlen);
 bool rf_2a4m1_ie_write(struct rf_2a4m1_ie_writer *w, uint8_t id, const uint8_t *data, uint8_t dlen);
 void rf_2a4m1_ieee80211_kdf_length(const uint8_t *rf_2a4m1_key, size_t key_len,
@@ -2566,6 +2778,18 @@ const struct rf_2a4m1_pmksa_entry *rf_2a4m1_pmksa_lookup_pmkid(struct rf_2a4m1_p
 					     const uint8_t bssid[6],
 					     const uint8_t pmkid[PMKSA_PMKID_LEN],
 					     uint64_t now_ms);
+bool rf_2a4m1_pno_add_matchset(struct rf_2a4m1_pno_ctx *p, const uint8_t *ssid, size_t ssid_len,
+                      bool has_rssi_thold, int32_t rssi_thold_dbm);
+bool rf_2a4m1_pno_add_plan(struct rf_2a4m1_pno_ctx *p, uint32_t interval_ms, uint32_t iterations);
+void rf_2a4m1_pno_clear_results(struct rf_2a4m1_pno_ctx *p);
+void rf_2a4m1_pno_init(struct rf_2a4m1_pno_ctx *p);
+uint32_t rf_2a4m1_pno_next_interval_ms(struct rf_2a4m1_pno_ctx *p);
+bool rf_2a4m1_pno_on_bss(struct rf_2a4m1_pno_ctx *p, const uint8_t bssid[6],
+                const uint8_t *ssid, size_t ssid_len,
+                uint8_t channel, int32_t rssi_dbm);
+bool rf_2a4m1_pno_start(struct rf_2a4m1_pno_ctx *p, uint64_t reqid,
+               bool has_min_rssi, int32_t min_rssi_dbm);
+void rf_2a4m1_pno_stop(struct rf_2a4m1_pno_ctx *p);
 bool rf_2a4m1_pspoll_parse(const uint8_t *in, size_t len, uint16_t *aid,
                   rf_2a4m1_mac_addr *bssid, rf_2a4m1_mac_addr *ta);
 enum rf_2a4m1_qos_admit_result rf_2a4m1_qos_admission_admit(struct rf_2a4m1_qos_admission *a, uint8_t tsid, uint8_t ac,
@@ -2583,6 +2807,15 @@ void rf_2a4m1_qos_ctrl_unpack(uint16_t v, struct rf_2a4m1_qos_ctrl *out);
 bool rf_2a4m1_qos_scan_ies(const uint8_t *ies, size_t len,
                   bool *saw_wmm_info, struct rf_2a4m1_edca_param *edca_out, bool *saw_edca);
 uint8_t rf_2a4m1_qos_up_to_ac(uint8_t up);
+void rf_2a4m1_rf_freq_cal_init(struct rf_2a4m1_rf_freq_cal *fc, int32_t init_cap,
+                      int32_t cap_min, int32_t cap_max,
+                      int32_t deadband, int32_t max_step);
+void rf_2a4m1_rf_freq_cal_sample(struct rf_2a4m1_rf_freq_cal *fc, int32_t freq_off);
+bool rf_2a4m1_rf_freq_cal_step(struct rf_2a4m1_rf_freq_cal *fc, int32_t *new_cap);
+void rf_2a4m1_rf_tssi_init(struct rf_2a4m1_rf_tssi_loop *tl, int32_t ref_tssi, int32_t slope_q8,
+                  int32_t comp_min_qdbm, int32_t comp_max_qdbm,
+                  int32_t step_max_qdbm, int32_t temp_ref);
+int32_t rf_2a4m1_rf_tssi_update(struct rf_2a4m1_rf_tssi_loop *tl, int32_t raw_tssi, int32_t temp_now);
 size_t rf_2a4m1_ric_rde_build(uint8_t *out, size_t cap, const struct rf_2a4m1_ric_rde *r);
 bool rf_2a4m1_ric_rde_parse(const uint8_t *ie, size_t len, struct rf_2a4m1_ric_rde *r);
 size_t rf_2a4m1_ric_request_build(uint8_t *out, size_t cap, uint8_t rdie_id,
@@ -2799,8 +3032,14 @@ int32_t rf_2a4m1_txpwr_resolve_qdbm(const struct rf_2a4m1_txpwr_ctx *t, uint8_t 
 bool rf_2a4m1_txpwr_set_reg_chan(struct rf_2a4m1_txpwr_ctx *t, uint8_t ch, int32_t reg_qdbm);
 void rf_2a4m1_txpwr_set_sar(struct rf_2a4m1_txpwr_ctx *t, enum rf_2a4m1_txpwr_band_idx band,
                    bool enable, int32_t sar_qdbm);
+void rf_2a4m1_txpwr_set_thermal_backoff(struct rf_2a4m1_txpwr_ctx *t, int32_t backoff_qdbm);
 void rf_2a4m1_txpwr_set_user(struct rf_2a4m1_txpwr_ctx *t, enum rf_2a4m1_txpwr_user_mode mode,
                     int32_t user_qdbm);
+int rf_2a4m1_wds_encap_eth(const uint8_t *eth, size_t eth_len,
+		  const rf_2a4m1_mac_addr *ra, const rf_2a4m1_mac_addr *ta,
+		  uint16_t seq_ctl, bool use_qos, uint16_t qos_ctl,
+		  uint8_t *out, size_t cap);
+int rf_2a4m1_wds_hdr_build(uint8_t *out, size_t cap, const struct rf_2a4m1_wds_hdr *h);
 size_t rf_2a4m1_wmm_info_build(uint8_t *out, size_t cap, uint8_t qos_info);
 bool rf_2a4m1_wmm_info_parse(const uint8_t *body, uint8_t dlen, uint8_t *qos_info_out);
 size_t rf_2a4m1_wmm_param_build(uint8_t *out, size_t cap, const struct rf_2a4m1_edca_param *p);
@@ -2812,6 +3051,7 @@ void rf_2a4m1_wpa_derive_ptk(const uint8_t pmk[RF_2A4M1_WPA_PMK_LEN],
                     const uint8_t anonce[RF_2A4M1_WPA_NONCE_LEN],
                     const uint8_t snonce[RF_2A4M1_WPA_NONCE_LEN],
                     uint8_t ptk[RF_2A4M1_WPA_PTK_LEN]);
+void rf_2a4m1_zero_mem(void *p, size_t n);
 
 /* -- inline helpers (lifted from header static-inline) -- */
 static inline uint16_t rf_2a4m1_get_le16(const uint8_t *p);

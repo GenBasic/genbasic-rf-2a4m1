@@ -26,8 +26,15 @@
 #define RF_2A4M1_RRM_HEARD_MAX      64
 
 /* file-local forward declarations */
+static bool rf_2a4m1_pno_eq(const uint8_t *a, const uint8_t *b, size_t n);
+static bool rf_2a4m1_pno_matches_any(const struct rf_2a4m1_pno_ctx *p,
+                            const uint8_t *ssid, size_t ssid_len,
+                            int32_t rssi_dbm);
+static bool rf_2a4m1_ssid_matches(const struct rf_2a4m1_ibss_state *st, const uint8_t *ssid, uint8_t ssid_len);
 static int rf_2a4m1_txpwr_5g_subband(uint8_t ch);
 static void rf_2a4m1_ft_name_sha256(const uint8_t *msg, size_t len, uint8_t out[RF_2A4M1_FT_KEY_NAME_LEN]);
+static void rf_2a4m1_upsert_peer(struct rf_2a4m1_ibss_state *st, const rf_2a4m1_mac_addr *peer_mac,
+			int8_t rssi_dbm, uint32_t now_ms);
 
 void rf_2a4m1_cqm_init(struct rf_2a4m1_cqm_ctx *c)
 {
@@ -659,6 +666,487 @@ bool rf_2a4m1_ric_response_parse(const uint8_t *in, size_t len, struct rf_2a4m1_
 	return true;
 }
 
+void rf_2a4m1_zero_mem(void *p, size_t n)
+{
+	uint8_t *b = (uint8_t *)p;
+
+	for (size_t i = 0; i < n; i++)
+		b[i] = 0u;
+}
+
+void rf_2a4m1_copy_mem(uint8_t *dst, const uint8_t *src, size_t n)
+{
+	for (size_t i = 0; i < n; i++)
+		dst[i] = src[i];
+}
+
+int rf_2a4m1_ibss_ie_build(uint8_t *out, size_t cap, uint16_t atim_window)
+{
+	if (!out || cap < 4u)
+		return -1;
+	out[0] = RF_2A4M1_IBSS_PARAMS_EID;
+	out[1] = RF_2A4M1_IBSS_PARAMS_IE_LEN;
+	out[2] = (uint8_t)(atim_window & 0xffu);
+	out[3] = (uint8_t)((atim_window >> 8) & 0xffu);
+	return 4;
+}
+
+void rf_2a4m1_ibss_generate_bssid(const uint8_t seed[RF_2A4M1_ETH_ALEN], rf_2a4m1_mac_addr *bssid_out)
+{
+	if (!seed || !bssid_out)
+		return;
+	rf_2a4m1_copy_mem(bssid_out->a, seed, RF_2A4M1_ETH_ALEN);
+	/* IEEE 802.11 §11.1.3.2: locally administered (bit 1 = 1), individual (bit 0 = 0). */
+	bssid_out->a[0] = (uint8_t)((bssid_out->a[0] & 0xfeu) | 0x02u);
+}
+
+void rf_2a4m1_ibss_init(struct rf_2a4m1_ibss_state *st)
+{
+	if (!st)
+		return;
+	rf_2a4m1_zero_mem(st, sizeof(*st));
+	st->state = (uint8_t)RF_2A4M1_IBSS_STATE_IDLE;
+}
+
+rf_2a4m1_s8021x_status rf_2a4m1_ibss_join(struct rf_2a4m1_ibss_state *st,
+			const uint8_t *ssid, uint8_t ssid_len,
+			const rf_2a4m1_mac_addr *bssid, uint8_t channel,
+			uint16_t beacon_int_tu, uint16_t atim_window)
+{
+	if (!st || !ssid || !bssid || ssid_len == 0u || ssid_len > RF_2A4M1_IBSS_MAX_SSID_LEN || channel == 0u)
+		return RF_2A4M1_S8021X_ERR_INVAL;
+	rf_2a4m1_ibss_init(st);
+	rf_2a4m1_copy_mem(st->ssid, ssid, ssid_len);
+	st->ssid_len = ssid_len;
+	st->bssid = *bssid;
+	st->channel = channel;
+	st->beacon_int_tu = beacon_int_tu ? beacon_int_tu : 100u;
+	st->atim_window = atim_window;
+	st->state = (uint8_t)RF_2A4M1_IBSS_STATE_JOINED;
+	return RF_2A4M1_S8021X_OK;
+}
+
+void rf_2a4m1_ibss_leave(struct rf_2a4m1_ibss_state *st)
+{
+	rf_2a4m1_ibss_init(st);
+}
+
+static bool rf_2a4m1_ssid_matches(const struct rf_2a4m1_ibss_state *st, const uint8_t *ssid, uint8_t ssid_len)
+{
+	if (st->ssid_len != ssid_len)
+		return false;
+	for (uint8_t i = 0; i < ssid_len; i++) {
+		if (st->ssid[i] != ssid[i])
+			return false;
+	}
+	return true;
+}
+
+static void rf_2a4m1_upsert_peer(struct rf_2a4m1_ibss_state *st, const rf_2a4m1_mac_addr *peer_mac,
+			int8_t rssi_dbm, uint32_t now_ms)
+{
+	int free_slot = -1;
+
+	for (uint32_t i = 0; i < RF_2A4M1_IBSS_MAX_PEERS; i++) {
+		if (st->peers[i].in_use) {
+			if (rf_2a4m1_mac_eq(&st->peers[i].mac, peer_mac)) {
+				st->peers[i].rssi_dbm = rssi_dbm;
+				st->peers[i].last_seen_ms = now_ms;
+				return;
+			}
+		} else if (free_slot < 0) {
+			free_slot = (int)i;
+		}
+	}
+	if (free_slot >= 0) {
+		st->peers[free_slot].in_use = 1u;
+		st->peers[free_slot].mac = *peer_mac;
+		st->peers[free_slot].rssi_dbm = rssi_dbm;
+		st->peers[free_slot].last_seen_ms = now_ms;
+	}
+}
+
+rf_2a4m1_s8021x_status rf_2a4m1_ibss_on_beacon(struct rf_2a4m1_ibss_state *st,
+			     const rf_2a4m1_mac_addr *peer_mac,
+			     const rf_2a4m1_mac_addr *peer_bssid,
+			     const uint8_t *ssid, uint8_t ssid_len,
+			     uint64_t peer_tsf_us, int8_t rssi_dbm,
+			     uint32_t now_ms, bool *merged_out)
+{
+	bool merged = false;
+
+	if (merged_out)
+		*merged_out = false;
+	if (!st || !peer_mac || !peer_bssid || !ssid)
+		return RF_2A4M1_S8021X_ERR_INVAL;
+	if (st->state != RF_2A4M1_IBSS_STATE_JOINED)
+		return RF_2A4M1_S8021X_ERR_STATE;
+	if (!rf_2a4m1_ssid_matches(st, ssid, ssid_len))
+		return RF_2A4M1_S8021X_OK;
+
+	rf_2a4m1_upsert_peer(st, peer_mac, rssi_dbm, now_ms);
+
+	/* IEEE 802.11 §11.1.3.4: adopt strictly larger TSF (and BSSID on split-cell merge). */
+	if (peer_tsf_us > st->tsf_us) {
+		st->tsf_us = peer_tsf_us;
+		if (!rf_2a4m1_mac_eq(&st->bssid, peer_bssid)) {
+			st->bssid = *peer_bssid;
+			st->merge_count++;
+			merged = true;
+		}
+	}
+	if (merged_out)
+		*merged_out = merged;
+	return RF_2A4M1_S8021X_OK;
+}
+
+uint8_t rf_2a4m1_ibss_prune_peers(struct rf_2a4m1_ibss_state *st, uint32_t now_ms, uint32_t timeout_ms)
+{
+	uint8_t alive = 0u;
+
+	if (!st)
+		return 0u;
+	for (uint32_t i = 0; i < RF_2A4M1_IBSS_MAX_PEERS; i++) {
+		if (!st->peers[i].in_use)
+			continue;
+		if ((uint32_t)(now_ms - st->peers[i].last_seen_ms) >= timeout_ms)
+			st->peers[i].in_use = 0u;
+		else
+			alive++;
+	}
+	return alive;
+}
+
+void rf_2a4m1_pno_init(struct rf_2a4m1_pno_ctx *p)
+{
+	if (!p)
+		return;
+	memset(p, 0, sizeof(*p));
+}
+
+void rf_2a4m1_pno_stop(struct rf_2a4m1_pno_ctx *p)
+{
+	if (!p)
+		return;
+	p->active = false;
+	p->cur_plan = 0;
+	p->cur_iter = 0;
+}
+
+bool rf_2a4m1_pno_add_matchset(struct rf_2a4m1_pno_ctx *p, const uint8_t *ssid, size_t ssid_len,
+                      bool has_rssi_thold, int32_t rssi_thold_dbm)
+{
+	struct rf_2a4m1_pno_matchset *m;
+
+	if (!p || p->n_matchsets >= RF_2A4M1_PNO_MAX_MATCHSETS || ssid_len > RF_2A4M1_PNO_MAX_SSID_LEN)
+		return false;
+	if (ssid_len > 0u && !ssid)
+		return false;
+	m = &p->matchsets[p->n_matchsets++];
+	memset(m, 0, sizeof(*m));
+	if (ssid_len > 0u)
+		memcpy(m->ssid, ssid, ssid_len);
+	m->ssid_len = (uint8_t)ssid_len;
+	m->has_rssi_thold = has_rssi_thold;
+	m->rssi_thold_dbm = rssi_thold_dbm;
+	return true;
+}
+
+bool rf_2a4m1_pno_add_plan(struct rf_2a4m1_pno_ctx *p, uint32_t interval_ms, uint32_t iterations)
+{
+	struct rf_2a4m1_pno_plan *pl;
+
+	if (!p || p->n_plans >= RF_2A4M1_PNO_MAX_PLANS || interval_ms == 0u)
+		return false;
+	pl = &p->plans[p->n_plans++];
+	pl->interval_ms = interval_ms;
+	pl->iterations = iterations;
+	return true;
+}
+
+bool rf_2a4m1_pno_start(struct rf_2a4m1_pno_ctx *p, uint64_t reqid,
+               bool has_min_rssi, int32_t min_rssi_dbm)
+{
+	if (!p || p->n_plans == 0u)
+		return false;
+	p->active = true;
+	p->reqid = reqid;
+	p->has_min_rssi = has_min_rssi;
+	p->min_rssi_dbm = min_rssi_dbm;
+	p->cur_plan = 0;
+	p->cur_iter = 0;
+	rf_2a4m1_pno_clear_results(p);
+	return true;
+}
+
+uint32_t rf_2a4m1_pno_next_interval_ms(struct rf_2a4m1_pno_ctx *p)
+{
+	const struct rf_2a4m1_pno_plan *pl;
+	uint32_t interval;
+
+	if (!p || !p->active || p->cur_plan >= p->n_plans)
+		return 0u;
+
+	pl = &p->plans[p->cur_plan];
+	interval = pl->interval_ms;
+	p->scans_run++;
+
+	if (pl->iterations > 0u) {
+		p->cur_iter++;
+		if (p->cur_iter >= pl->iterations) {
+			p->cur_plan++;
+			p->cur_iter = 0;
+			if (p->cur_plan >= p->n_plans)
+				p->active = false;
+		}
+	}
+	return interval;
+}
+
+void rf_2a4m1_pno_clear_results(struct rf_2a4m1_pno_ctx *p)
+{
+	if (!p)
+		return;
+	memset(p->results, 0, sizeof(p->results));
+	p->n_results = 0;
+}
+
+static bool rf_2a4m1_pno_eq(const uint8_t *a, const uint8_t *b, size_t n)
+{
+	size_t i;
+
+	for (i = 0; i < n; i++) {
+		if (a[i] != b[i])
+			return false;
+	}
+	return true;
+}
+
+static bool rf_2a4m1_pno_matches_any(const struct rf_2a4m1_pno_ctx *p,
+                            const uint8_t *ssid, size_t ssid_len,
+                            int32_t rssi_dbm)
+{
+	uint8_t i;
+
+	if (p->has_min_rssi && rssi_dbm < p->min_rssi_dbm)
+		return false;
+
+	/* No matchsets -> wildcard match (any BSS clearing min_rssi). */
+	if (p->n_matchsets == 0u)
+		return true;
+
+	for (i = 0; i < p->n_matchsets; i++) {
+		const struct rf_2a4m1_pno_matchset *m = &p->matchsets[i];
+
+		if (m->ssid_len == 0u ||
+		    (m->ssid_len == ssid_len &&
+		     rf_2a4m1_pno_eq(m->ssid, ssid, ssid_len))) {
+			if (!m->has_rssi_thold || rssi_dbm >= m->rssi_thold_dbm)
+				return true;
+		}
+	}
+	return false;
+}
+
+bool rf_2a4m1_pno_on_bss(struct rf_2a4m1_pno_ctx *p, const uint8_t bssid[6],
+                const uint8_t *ssid, size_t ssid_len,
+                uint8_t channel, int32_t rssi_dbm)
+{
+	uint8_t i;
+	struct rf_2a4m1_pno_result *slot = NULL;
+	int32_t worst_rssi = 0;
+	uint8_t worst_idx = 0;
+
+	if (!p || !p->active || !bssid || ssid_len > RF_2A4M1_PNO_MAX_SSID_LEN)
+		return false;
+	if (ssid_len > 0u && !ssid)
+		return false;
+	if (!rf_2a4m1_pno_matches_any(p, ssid, ssid_len, rssi_dbm))
+		return false;
+
+	/* Deduplicate by BSSID; report again only if RSSI improved by >= 3 dB. */
+	for (i = 0; i < p->n_results; i++) {
+		if (p->results[i].valid &&
+		    rf_2a4m1_pno_eq(p->results[i].bssid, bssid, 6u)) {
+			if (rssi_dbm >= p->results[i].rssi_dbm + 3) {
+				p->results[i].rssi_dbm = rssi_dbm;
+				p->results[i].channel = channel;
+				p->matches_found++;
+				return true;
+			}
+			return false;
+		}
+	}
+
+	if (p->n_results < RF_2A4M1_PNO_MAX_RESULTS) {
+		slot = &p->results[p->n_results++];
+	} else {
+		/* Evict weakest entry only if the new BSS is stronger. */
+		worst_rssi = p->results[0].rssi_dbm;
+		for (i = 1u; i < RF_2A4M1_PNO_MAX_RESULTS; i++) {
+			if (p->results[i].rssi_dbm < worst_rssi) {
+				worst_rssi = p->results[i].rssi_dbm;
+				worst_idx = i;
+			}
+		}
+		if (rssi_dbm <= worst_rssi)
+			return false;
+		slot = &p->results[worst_idx];
+	}
+
+	memset(slot, 0, sizeof(*slot));
+	memcpy(slot->bssid, bssid, 6u);
+	if (ssid_len > 0u)
+		memcpy(slot->ssid, ssid, ssid_len);
+	slot->ssid_len = (uint8_t)ssid_len;
+	slot->channel = channel;
+	slot->rssi_dbm = rssi_dbm;
+	slot->valid = true;
+	p->matches_found++;
+	return true;
+}
+
+void rf_2a4m1_rf_freq_cal_init(struct rf_2a4m1_rf_freq_cal *fc, int32_t init_cap,
+                      int32_t cap_min, int32_t cap_max,
+                      int32_t deadband, int32_t max_step)
+{
+	if (!fc)
+		return;
+	memset(fc, 0, sizeof(*fc));
+	fc->cap_min = cap_min;
+	fc->cap_max = (cap_max >= cap_min) ? cap_max : cap_min;
+	if (init_cap < fc->cap_min)
+		init_cap = fc->cap_min;
+	else if (init_cap > fc->cap_max)
+		init_cap = fc->cap_max;
+	fc->cap_code = init_cap;
+	fc->deadband = (deadband >= 0) ? deadband : 0;
+	fc->max_step = (max_step > 0) ? max_step : 1;
+	fc->min_samples = 4u;
+}
+
+void rf_2a4m1_rf_freq_cal_sample(struct rf_2a4m1_rf_freq_cal *fc, int32_t freq_off)
+{
+	if (!fc)
+		return;
+	if (fc->foff_count < 0xffffu) {
+		fc->foff_sum += freq_off;
+		fc->foff_count++;
+	}
+}
+
+bool rf_2a4m1_rf_freq_cal_step(struct rf_2a4m1_rf_freq_cal *fc, int32_t *new_cap)
+{
+	int32_t avg;
+	int32_t delta = 0;
+	int32_t next;
+
+	if (!fc || fc->foff_count < fc->min_samples)
+		return false;
+
+	avg = fc->foff_sum / (int32_t)fc->foff_count;
+	fc->foff_sum = 0;
+	fc->foff_count = 0;
+
+	if (avg > fc->deadband) {
+		delta = avg - fc->deadband;
+		if (delta > fc->max_step)
+			delta = fc->max_step;
+	} else if (avg < -fc->deadband) {
+		delta = avg + fc->deadband;
+		if (delta < -fc->max_step)
+			delta = -fc->max_step;
+	} else {
+		return false;
+	}
+
+	/* Positive RX frequency offset -> decrease XTAL cap code (and vice versa). */
+	next = fc->cap_code - delta;
+	if (next < fc->cap_min)
+		next = fc->cap_min;
+	else if (next > fc->cap_max)
+		next = fc->cap_max;
+
+	if (next == fc->cap_code)
+		return false;
+
+	fc->cap_code = next;
+	fc->updates_applied++;
+	if (new_cap)
+		*new_cap = next;
+	return true;
+}
+
+void rf_2a4m1_rf_tssi_init(struct rf_2a4m1_rf_tssi_loop *tl, int32_t ref_tssi, int32_t slope_q8,
+                  int32_t comp_min_qdbm, int32_t comp_max_qdbm,
+                  int32_t step_max_qdbm, int32_t temp_ref)
+{
+	if (!tl)
+		return;
+	memset(tl, 0, sizeof(*tl));
+	tl->ref_tssi = ref_tssi;
+	tl->slope_q8 = (slope_q8 > 0) ? slope_q8 : 256; /* default 1.0 TSSI/qdbm */
+	tl->comp_min_qdbm = comp_min_qdbm;
+	tl->comp_max_qdbm = (comp_max_qdbm >= comp_min_qdbm)
+		? comp_max_qdbm : comp_min_qdbm;
+	tl->step_max_qdbm = (step_max_qdbm > 0) ? step_max_qdbm : 1;
+	tl->temp_ref = temp_ref;
+	tl->temp_last = temp_ref;
+}
+
+int32_t rf_2a4m1_rf_tssi_update(struct rf_2a4m1_rf_tssi_loop *tl, int32_t raw_tssi, int32_t temp_now)
+{
+	int32_t sample_q3;
+	int32_t avg_tssi;
+	int32_t err_tssi;
+	int32_t err_qdbm;
+	int32_t step;
+	int32_t next;
+
+	if (!tl)
+		return 0;
+
+	tl->temp_last = temp_now;
+	tl->ticks++;
+
+	/* Smooth TSSI with alpha = 1/4 in q3 fixed point. */
+	sample_q3 = raw_tssi * 8;
+	if (!tl->tssi_valid) {
+		tl->ewma_tssi_q3 = sample_q3;
+		tl->tssi_valid = true;
+	} else {
+		int32_t diff = sample_q3 - tl->ewma_tssi_q3;
+		int32_t d = (diff >= 0) ? (diff >> 2) : -((-diff) >> 2);
+
+		if (d == 0 && diff != 0)
+			d = (diff > 0) ? 1 : -1;
+		tl->ewma_tssi_q3 += d;
+	}
+
+	avg_tssi = (tl->ewma_tssi_q3 >= 0)
+		? ((tl->ewma_tssi_q3 + 4) / 8)
+		: ((tl->ewma_tssi_q3 - 4) / 8);
+
+	/* Positive error (ref > measured) means PA power dropped -> boost comp_qdbm. */
+	err_tssi = tl->ref_tssi - avg_tssi;
+	err_qdbm = (err_tssi * 256) / tl->slope_q8;
+
+	step = err_qdbm;
+	if (step > tl->step_max_qdbm)
+		step = tl->step_max_qdbm;
+	else if (step < -tl->step_max_qdbm)
+		step = -tl->step_max_qdbm;
+
+	next = tl->comp_qdbm + step;
+	if (next < tl->comp_min_qdbm)
+		next = tl->comp_min_qdbm;
+	else if (next > tl->comp_max_qdbm)
+		next = tl->comp_max_qdbm;
+
+	tl->comp_qdbm = next;
+	return next;
+}
+
 static int rf_2a4m1_txpwr_5g_subband(uint8_t ch)
 {
 	if (ch >= 36u && ch <= 48u)
@@ -731,6 +1219,13 @@ void rf_2a4m1_txpwr_set_user(struct rf_2a4m1_txpwr_ctx *t, enum rf_2a4m1_txpwr_u
 		return;
 	t->user_mode = (uint8_t)mode;
 	t->user_qdbm = user_qdbm;
+}
+
+void rf_2a4m1_txpwr_set_thermal_backoff(struct rf_2a4m1_txpwr_ctx *t, int32_t backoff_qdbm)
+{
+	if (!t)
+		return;
+	t->thermal_backoff_qdbm = (backoff_qdbm > 0) ? backoff_qdbm : 0;
 }
 
 int32_t rf_2a4m1_txpwr_resolve_qdbm(const struct rf_2a4m1_txpwr_ctx *t, uint8_t ch,

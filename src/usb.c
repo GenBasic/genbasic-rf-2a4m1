@@ -1082,10 +1082,25 @@ int rf_2a4m1_usb_probe_setup(struct rf_2a4m1_dev *dev)
 	INIT_WORK(&dev->rx_work, rf_2a4m1_rx_work);
 	INIT_DELAYED_WORK(&dev->ba_ro_work, rf_2a4m1_ba_ro_work);
 	INIT_DELAYED_WORK(&dev->roc_work, rf_2a4m1_roc_work);
+	spin_lock_init(&dev->pno_lock);
+	INIT_DELAYED_WORK(&dev->pno_work, rf_2a4m1_pno_work);
+	spin_lock_init(&dev->wow_lock);
+	mutex_init(&dev->ibss_lock);
+	INIT_DELAYED_WORK(&dev->ibss_bcn_work, rf_2a4m1_ibss_bcn_work);
 	dev->rx_ccmp_scratch = kmalloc(RF_2A4M1_RX_CCMP_SCRATCH_SZ, GFP_KERNEL);
 	if (dev->rx_ccmp_scratch)
 		dev->rx_ccmp_scratch_sz = RF_2A4M1_RX_CCMP_SCRATCH_SZ;
 	rf_2a4m1_ht_rc_init(&dev->tx_rc, 7);
+	rf_2a4m1_cqm_init(&dev->cqm);
+	mutex_init(&dev->txpwr_lock);
+	rf_2a4m1_txpwr_init(&dev->txpwr, 0, 20 * 4, 20 * 4);
+	rf_2a4m1_pno_init(&dev->pno);
+	rf_2a4m1_fw_wow_pat_init(&dev->wow, dev->macaddr.a);
+	rf_2a4m1_ibss_init(&dev->ibss);
+	rf_2a4m1_rf_freq_cal_init(&dev->freq_cal, 0x20, 0, 0x5f, 2, 2);
+	rf_2a4m1_rf_tssi_init(&dev->tssi_loop, 0, 256, -24, 0, 2, 0);
+	dev->tx_mcs_mask = 0xffu;
+	dev->tx_legacy_mask = 0xfffu;
 	/* The AP-side items live here too, not in start_ap: they are queued from TX and
 	 * PS paths (rf_2a4m1_ap_beacon_tim_update, the txrec drain, the PS retry) whose
 	 * guards are data, not code, so "it can only happen once the AP is up" was a
@@ -4110,14 +4125,19 @@ static int rf_2a4m1_rxdc_cal(struct rf_2a4m1_dev *dev)
 	return err;
 }
 
-/* BW20 filter calibration (cal=true during init_cal, false at channel set). */
+/* BW20/BW40 filter calibration (cal=true during init_cal, false at channel set). */
 static int rf_2a4m1_set_bw_filter(struct rf_2a4m1_dev *dev, bool cal)
 {
-	u32 filter = cal ? 0 : 0x10000;	/* BW20: no 0x100 bit */
-	int ret = rf_2a4m1_mcu_calibrate(dev, MCU_CAL_BW, filter | 1);	/* TX */
+	u32 filter = cal ? 0 : 0x10000;
 
-	if (ret < 0)
-		return ret;
+	if (dev->cur_bw == 40)
+		filter |= 0x00100;
+	{
+		int ret = rf_2a4m1_mcu_calibrate(dev, MCU_CAL_BW, filter | 1);	/* TX */
+
+		if (ret < 0)
+			return ret;
+	}
 	return rf_2a4m1_mcu_calibrate(dev, MCU_CAL_BW, filter);		/* RX */
 }
 
@@ -4488,6 +4508,8 @@ static int rf_2a4m1_phy_init(struct rf_2a4m1_dev *dev)
 	(void)rf_2a4m1_reg_read(dev, MT_RF_PA_MODE_CFG1);
 	if ((ret = rf_2a4m1_rf_wr(dev, 0, 12, dev->ee.rf_freq_off)) < 0)
 		return ret;
+	rf_2a4m1_rf_freq_cal_init(&dev->freq_cal, dev->ee.rf_freq_off, 0, 0x5f, 2, 2);
+	rf_2a4m1_rf_tssi_init(&dev->tssi_loop, 0, 256, -24, 0, 2, dev->ee.ref_temp);
 	if ((ret = rf_2a4m1_wr_rf_table(dev, rf_2a4m1_rf_central,
 					ARRAY_SIZE(rf_2a4m1_rf_central))) < 0)
 		return ret;
@@ -4503,7 +4525,8 @@ static int rf_2a4m1_phy_init(struct rf_2a4m1_dev *dev)
 }
 
 /* 2.4 GHz, 20 MHz channel program. */
-int rf_2a4m1_do_set_channel(struct rf_2a4m1_dev *dev, int channel)
+int rf_2a4m1_do_set_channel_bw(struct rf_2a4m1_dev *dev, int channel,
+			       u8 bw_mhz, bool ext_below)
 {
 	static const u8 freq_plan[14][4] = {
 		{0x99,0x99,0x09,0x50},{0x46,0x44,0x0a,0x50},{0xec,0xee,0x0a,0x50},{0x99,0x99,0x0b,0x50},
@@ -4513,12 +4536,26 @@ int rf_2a4m1_do_set_channel(struct rf_2a4m1_dev *dev, int channel)
 	};
 	struct rf_2a4m1_eeprom *ee = &dev->ee;
 	int idx = channel - 1, i, ret;
+	u8 bw = (bw_mhz == 40) ? 40 : 20;
 	u32 pwr;
 
 	if (idx < 0 || idx > 13)
 		return -EINVAL;
+	if (bw == 40) {
+		if (ext_below && idx > 1)
+			idx -= 2;
+		else if (!ext_below && idx < 12)
+			idx += 2;
+		else
+			bw = 20;
+	}
+	dev->cur_bw = bw;
+	dev->cur_ext_below = (bw == 40) && ext_below;
 
 	rf_2a4m1_seq_ch_begin();
+	rf_2a4m1_bbp_rmw(dev, 4, 0x18, bw == 40 ? 0x10 : 0);
+	rf_2a4m1_bbp_rmw(dev, 3, 0x20, dev->cur_ext_below ? 0x20 : 0);
+	rf_2a4m1_reg_rmw(dev, MT_TX_BAND_CFG, 1, dev->cur_ext_below ? 1 : 0);
 	for (i = 0; i < 4; i++)
 		if ((ret = rf_2a4m1_rf_wr(dev, 0, 17 + i, freq_plan[idx][i])) < 0) {
 			rf_2a4m1_seq_ch_end();
@@ -4649,22 +4686,27 @@ int rf_2a4m1_do_set_channel(struct rf_2a4m1_dev *dev, int channel)
 				channel, raw17a, raw17b, raw_r0, bbp_raw);
 		}
 	}
-	/* U-Boot mt7601u_hop_step HOP_TX_ALC, clamped by PB1 regulatory max_reg_power
-	 * (MT7601U target power is 0.5 dBm units; 0 means pre-register default 20 dBm). */
+	/* U-Boot mt7601u_hop_step HOP_TX_ALC, clamped by core txpwr resolver
+	 * (min of regulatory, SAR, user limit/fixed, thermal; MT7601U target
+	 * power register MT_TX_ALC_CFG_0 uses 0.5 dBm units = qdbm / 2). */
 	{
+		int qdbm;
 		u8 alc_pwr = ee->chan_pwr[idx] & 0x3f;
-		u8 reg_dbm = dev->reg_pwr_dbm[idx] ? dev->reg_pwr_dbm[idx] : 20;
-		u8 reg_cap = (reg_dbm * 2u > 0x3fu) ? 0x3fu : (u8)(reg_dbm * 2u);
+		u8 cap;
 
-		if (alc_pwr > reg_cap)
-			alc_pwr = reg_cap;
+		mutex_lock(&dev->txpwr_lock);
+		qdbm = rf_2a4m1_txpwr_resolve_qdbm(&dev->txpwr, (u8)channel, 0);
+		cap = (qdbm <= 0) ? 0u : (u8)min_t(int, qdbm / 2, 0x3f);
+		if (alc_pwr > cap)
+			alc_pwr = cap;
 		rf_2a4m1_reg_rmw(dev, MT_TX_ALC_CFG_0, 0x3f3f, alc_pwr);
+		mutex_unlock(&dev->txpwr_lock);
 	}
 	for (i = 62; i <= 64; i++)
 		rf_2a4m1_bbp_wr(dev, (u8)i, (u8)(0x37 - ee->lna_gain));
 
 	rf_2a4m1_vco_cal(dev);
-	rf_2a4m1_bbp_rmw(dev, 4, 0x18, 0);		/* bbp_set_bw(BW20) */
+	rf_2a4m1_bbp_rmw(dev, 4, 0x18, bw == 40 ? 0x10 : 0);
 	if ((ret = rf_2a4m1_set_bw_filter(dev, false)) < 0) {
 		rf_2a4m1_seq_ch_end();
 		return ret;
@@ -4686,6 +4728,11 @@ int rf_2a4m1_do_set_channel(struct rf_2a4m1_dev *dev, int channel)
 	rf_2a4m1_seq_ch_end();
 	dev->cur_channel = channel;
 	return 0;
+}
+
+int rf_2a4m1_do_set_channel(struct rf_2a4m1_dev *dev, int channel)
+{
+	return rf_2a4m1_do_set_channel_bw(dev, channel, 20, false);
 }
 
 static int rf_2a4m1_write_mac_initvals(struct rf_2a4m1_dev *dev)
@@ -7052,6 +7099,17 @@ static void rf_2a4m1_rx_deliver_skb(struct rf_2a4m1_dev *dev,
 		rf_2a4m1_pn_replay_commit(&dev->sme.data_rx_replay,
 					  cb->tid, cb->pn);
 	}
+	if (READ_ONCE(dev->wow.armed)) {
+		struct rf_2a4m1_fw_wow_wakeup wu;
+		bool wake;
+
+		spin_lock_bh(&dev->wow_lock);
+		wake = rf_2a4m1_fw_wow_pat_eval_eth(&dev->wow, skb->data,
+						    skb->len, &wu);
+		spin_unlock_bh(&dev->wow_lock);
+		if (wake)
+			rf_2a4m1_wow_wakeup_fire(dev, &wu);
+	}
 	skb->protocol = eth_type_trans(skb, ndev);
 	ndev->stats.rx_packets++;
 	ndev->stats.rx_bytes += frame_len;
@@ -7192,11 +7250,20 @@ static bool rf_2a4m1_rx_to_netdev(struct rf_2a4m1_dev *dev,
 		rf_2a4m1_ap_note_rx(dev, hdr->addr2);
 
 	/* Station RX BSSID check (S8-6): accept only FromDS infrastructure data
-	 * from our associated AP BSSID (addr2). */
-	if (!dev->ap_up) {
+	 * from our associated AP BSSID (addr2). In IBSS mode accept ToDS=0/FromDS=0
+	 * frames matching our IBSS BSSID (addr3). */
+	if (ndev->ieee80211_ptr &&
+	    ndev->ieee80211_ptr->iftype == NL80211_IFTYPE_ADHOC) {
+		if (dev->ibss.state != RF_2A4M1_IBSS_STATE_JOINED)
+			return false;
+		if (ieee80211_has_fromds(fc) || ieee80211_has_tods(fc) ||
+		    !ether_addr_equal(hdr->addr3, dev->ibss.bssid.a))
+			return true;
+	} else if (!dev->ap_up) {
 		if (dev->sme.state < RF_2A4M1_SME_ASSOCED)
 			return false;
-		if (!ieee80211_has_fromds(fc) || ieee80211_has_tods(fc) ||
+		if (!ieee80211_has_fromds(fc) ||
+		    (ieee80211_has_tods(fc) && !dev->wdev.use_4addr) ||
 		    !ether_addr_equal(hdr->addr2, dev->sme.peer.a))
 			return true;
 	}
@@ -7329,19 +7396,35 @@ static bool rf_2a4m1_rx_to_netdev(struct rf_2a4m1_dev *dev,
 			/* Crypto + MIC verify first; pass rp=NULL so PN replay is
 			 * checked read-only here (before BA reorder) and committed on
 			 * in-order delivery in rf_2a4m1_rx_deliver_skb(). */
-			r = rf_2a4m1_ccmp_decrypt_rx(data, len, hdrlen,
-						     dev->sme.installed_tk,
-						     decbuf, len, &rx_pn,
-						     NULL);
-			if (r >= 0) {
-				unsigned int tid = rf_2a4m1_pn_replay_tid(data);
+			{
+				bool is_mcast = is_multicast_ether_addr(data + 4);
+				u8 cipher = is_mcast ? dev->sta_group_cipher :
+					    rf_2a4m1_sme_pairwise_cipher(&dev->sme);
+				const u8 *key = is_mcast ? dev->sme.gtk :
+						dev->sme.installed_tk;
 
-				if (!rf_2a4m1_pn_replay_ok(&dev->sme.data_rx_replay,
-							   tid, rx_pn)) {
-					r = RF_2A4M1_CCMP_RX_E_REPLAY;
-				} else {
-					rx_pn_tid = (u8)tid;
-					rx_has_pn = true;
+				if (cipher == RF_2A4M1_PMF_CIPHER_GCMP128)
+					r = rf_2a4m1_gcmp_decrypt_rx(data, len, hdrlen,
+								     key, decbuf, len,
+								     &rx_pn, NULL);
+				else if (cipher == RF_2A4M1_PMF_CIPHER_GCMP256)
+					r = rf_2a4m1_gcmp256_decrypt_rx(data, len, hdrlen,
+									key, decbuf, len,
+									&rx_pn, NULL);
+				else
+					r = rf_2a4m1_ccmp_decrypt_rx(data, len, hdrlen,
+								     key, decbuf, len,
+								     &rx_pn, NULL);
+				if (r >= 0 && !is_mcast) {
+					unsigned int tid = rf_2a4m1_pn_replay_tid(data);
+
+					if (!rf_2a4m1_pn_replay_ok(&dev->sme.data_rx_replay,
+								   tid, rx_pn)) {
+						r = RF_2A4M1_CCMP_RX_E_REPLAY;
+					} else {
+						rx_pn_tid = (u8)tid;
+						rx_has_pn = true;
+					}
 				}
 			}
 			if (r < 0) {
@@ -8855,6 +8938,10 @@ static void rf_2a4m1_rx_process_seg(struct rf_2a4m1_dev *dev,
 					rf_2a4m1_cqm_on_rssi(&dev->cqm,
 							     (s32)info.rssi);
 
+				if (rxwi && rxwi_len >= 20)
+					rf_2a4m1_rf_freq_cal_sample(&dev->freq_cal,
+								    (s8)rxwi[19]);
+
 				if (cev == RF_2A4M1_CQM_EV_RSSI_LOW ||
 				    cev == RF_2A4M1_CQM_EV_RSSI_HIGH)
 					cfg80211_cqm_rssi_notify(
@@ -9542,6 +9629,123 @@ void rf_2a4m1_usb_proc_exit(void)
 
 /* --- ops --- */
 
+void rf_2a4m1_usb_apply_tx_power_locked(struct rf_2a4m1_dev *dev)
+{
+	int ch, idx, qdbm;
+	u8 alc_pwr, cap;
+
+	if (!dev || !dev->hw_inited)
+		return;
+	ch = dev->cur_channel;
+	if (ch < 1 || ch > 14)
+		return;
+	idx = ch - 1;
+	alc_pwr = dev->ee.chan_pwr[idx] & 0x3f;
+	qdbm = rf_2a4m1_txpwr_resolve_qdbm(&dev->txpwr, (u8)ch, 0);
+	cap = (qdbm <= 0) ? 0u : (u8)min_t(int, qdbm / 2, 0x3f);
+	if (alc_pwr > cap)
+		alc_pwr = cap;
+	rf_2a4m1_reg_rmw(dev, MT_TX_ALC_CFG_0, 0x3f3f, alc_pwr);
+}
+
+/* IEEE 802.11e / WMM DSCP/Traffic-Class -> UP (0..7) -> AC via core qos.c.
+ * EAPOL (0x888E) and TDLS (0x890D) map to UP 6 (AC_VO) so control never stalls. */
+static u8 rf_2a4m1_eth_to_up(const u8 *eth, unsigned int eth_len)
+{
+	u16 ethertype;
+
+	if (!eth || eth_len < ETH_HLEN)
+		return 0;
+	ethertype = ((u16)eth[12] << 8) | eth[13];
+	if (ethertype == ETH_P_PAE || ethertype == 0x890d)
+		return 6;
+	if (ethertype == ETH_P_IP && eth_len >= ETH_HLEN + 2)
+		return (eth[ETH_HLEN + 1] >> 5) & 7u;
+	if (ethertype == ETH_P_IPV6 && eth_len >= ETH_HLEN + 2)
+		return ((eth[ETH_HLEN] & 0x0fu) >> 1) & 7u;
+	return 0;
+}
+
+static u8 rf_2a4m1_eth_to_ac(const u8 *eth, unsigned int eth_len)
+{
+	return rf_2a4m1_qos_up_to_ac(rf_2a4m1_eth_to_up(eth, eth_len));
+}
+
+void rf_2a4m1_usb_set_bssid(struct rf_2a4m1_dev *dev, const u8 *bssid)
+{
+	if (!dev || !dev->hw_inited || !bssid)
+		return;
+	rf_2a4m1_reg_write(dev, MT_MAC_BSSID_DW0, get_unaligned_le32(bssid));
+	rf_2a4m1_reg_write(dev, MT_MAC_BSSID_DW1,
+			   (u32)bssid[4] | ((u32)bssid[5] << 8));
+}
+
+int rf_2a4m1_usb_ibss_data_tx(struct rf_2a4m1_dev *dev, const u8 *eth,
+			      unsigned int eth_len)
+{
+	struct rf_2a4m1_mpdu m;
+	struct rf_2a4m1_tx_params tp;
+	const u8 *da, *payload;
+	unsigned int plen, o;
+	u16 ethertype, sc;
+	u8 *frame;
+	int ret;
+
+	if (!dev || !dev->hw_inited ||
+	    dev->ibss.state != RF_2A4M1_IBSS_STATE_JOINED)
+		return -ENODEV;
+	if (eth_len < ETH_HLEN)
+		return -EINVAL;
+	plen = eth_len - ETH_HLEN;
+	if (24 + 8 + plen + MT7601U_TXWI_SIZE + 8 > RF_2A4M1_TX_BUF_SZ)
+		return -EMSGSIZE;
+
+	da        = eth;
+	ethertype = ((u16)eth[12] << 8) | eth[13];
+	payload   = eth + ETH_HLEN;
+
+	frame = kmalloc(24 + 8 + plen, GFP_ATOMIC);
+	if (!frame)
+		return -ENOMEM;
+
+	/* IEEE 802.11 IBSS Data: ToDS=0, FromDS=0; A1=DA, A2=SA, A3=BSSID. */
+	frame[0] = 0x08;
+	frame[1] = 0x00;
+	frame[2] = 0;
+	frame[3] = 0;
+	ether_addr_copy(frame + 4, da);
+	ether_addr_copy(frame + 10, dev->ndev ? dev->ndev->dev_addr : dev->macaddr.a);
+	ether_addr_copy(frame + 16, dev->ibss.bssid.a);
+	sc = (u16)(dev->data_seq++ << 4);
+	put_unaligned_le16(sc, frame + 22);
+	o = 24;
+	frame[o++] = 0xaa; frame[o++] = 0xaa; frame[o++] = 0x03;
+	frame[o++] = 0x00; frame[o++] = 0x00; frame[o++] = 0x00;
+	frame[o++] = (u8)(ethertype >> 8);
+	frame[o++] = (u8)(ethertype & 0xff);
+	if (plen)
+		memcpy(frame + o, payload, plen);
+	o += plen;
+
+	memset(&tp, 0, sizeof(tp));
+	tp.wcid     = 0xff;
+	tp.key_slot = 0xff;
+	tp.ac       = rf_2a4m1_eth_to_ac(eth, eth_len);
+	tp.gen      = RF_2A4M1_HAL_GEN_LEGACY;
+	tp.phy_mode = RF_2A4M1_HAL_PHY_OFDM;
+	tp.mcs      = 0;
+	tp.bw_mhz   = (dev->cur_bw == 40 && tp.phy_mode == RF_2A4M1_HAL_PHY_HT) ? 40 : 20;
+	tp.n_ss     = 1;
+	tp.no_ack   = is_multicast_ether_addr(da);
+
+	m.data = frame;
+	m.len  = (u16)o;
+	m.cap  = (u16)o;
+	ret = dev->hal.ops->tx(&dev->hal, &m, &tp);
+	kfree(frame);
+	return ret;
+}
+
 void rf_2a4m1_usb_tx_settle(struct rf_2a4m1_dev *dev)
 {
 	if (!usb_wait_anchor_empty_timeout(&dev->tx_anchor, 200))
@@ -9558,24 +9762,30 @@ void rf_2a4m1_usb_install_hw_gtk(struct rf_2a4m1_dev *dev)
 {
 	const u8 *gtk = dev->sme.gtk;
 	const u8 keyid = dev->sme.gtk_keyid & 3;
+	bool sw_gcmp = (dev->sta_group_cipher == RF_2A4M1_PMF_CIPHER_GCMP128 ||
+			dev->sta_group_cipher == RF_2A4M1_PMF_CIPHER_GCMP256);
 	int i, gid;
 
 	for (gid = keyid ? keyid : 1; gid <= (keyid ? keyid : 2); gid++) {
 		u32 mode;
 
-		for (i = 0; i < 4; i++)
-			rf_2a4m1_reg_write(dev, MT_SKEY(0, gid) + i * 4,
-					   get_unaligned_le32(gtk + i * 4));
-		for (i = 4; i < 8; i++)
-			rf_2a4m1_reg_write(dev, MT_SKEY(0, gid) + i * 4, 0);
+		if (!sw_gcmp) {
+			for (i = 0; i < 4; i++)
+				rf_2a4m1_reg_write(dev, MT_SKEY(0, gid) + i * 4,
+						   get_unaligned_le32(gtk + i * 4));
+			for (i = 4; i < 8; i++)
+				rf_2a4m1_reg_write(dev, MT_SKEY(0, gid) + i * 4, 0);
+		}
 		mode = rf_2a4m1_reg_read(dev, MT_SKEY_MODE_0(0));
 		mode &= ~(MT_SKEY_MODE_MASK << MT_SKEY_MODE_SHIFT(0, gid));
-		mode |= (u32)MT_CIPHER_AES_CCMP << MT_SKEY_MODE_SHIFT(0, gid);
+		if (!sw_gcmp)
+			mode |= (u32)MT_CIPHER_AES_CCMP << MT_SKEY_MODE_SHIFT(0, gid);
 		rf_2a4m1_reg_write(dev, MT_SKEY_MODE_0(0), mode);
 	}
 	memcpy(dev->hw_gtk, gtk, sizeof(dev->hw_gtk));
 	dev->hw_gtk_keyid = dev->sme.gtk_keyid;
-	dev_info(dev->dev, "hwcrypto: group key programmed, key id %u\n", keyid);
+	dev_info(dev->dev, "hwcrypto: group key %s programmed, key id %u\n",
+		 sw_gcmp ? "(GCMP host SW)" : "(HW CCMP)", keyid);
 }
 
 /*
@@ -9599,7 +9809,10 @@ int rf_2a4m1_usb_install_hw_keys(struct rf_2a4m1_dev *dev)
 	const u8 idx = RF_2A4M1_HW_WCID;
 	const u8 *bssid = dev->sme.peer.a;
 	const u8 *tk = dev->sme.installed_tk;
-	u32 attr;
+	u8 pc = rf_2a4m1_sme_pairwise_cipher(&dev->sme);
+	bool sw_gcmp = (pc == RF_2A4M1_PMF_CIPHER_GCMP128 ||
+			pc == RF_2A4M1_PMF_CIPHER_GCMP256);
+	u32 attr = 0;
 	int i;
 
 	if (!dev->hw_inited)
@@ -9607,20 +9820,26 @@ int rf_2a4m1_usb_install_hw_keys(struct rf_2a4m1_dev *dev)
 	if (!dev->sme.ptk_installed || !dev->sme.data_key_valid)
 		return -EINVAL;
 
-	/* Pairwise TK -> WCID key slot (unicast HW CCMP TX + RX). */
+	/* Pairwise TK -> WCID key slot (unicast HW CCMP TX + RX, or NONE for
+	 * host-offloaded GCMP-128/256 so the chip passes Protected frames up). */
 	rf_2a4m1_reg_write(dev, MT_WCID_ADDR(idx), get_unaligned_le32(bssid));
 	rf_2a4m1_reg_write(dev, MT_WCID_ADDR(idx) + 4,
 			   (u32)bssid[4] | ((u32)bssid[5] << 8));
-	for (i = 0; i < 4; i++)			/* 16-B TK in the low half ... */
-		rf_2a4m1_reg_write(dev, MT_WCID_KEY(idx) + i * 4,
-				   get_unaligned_le32(tk + i * 4));
-	for (i = 4; i < 8; i++)			/* ... high half zeroed */
-		rf_2a4m1_reg_write(dev, MT_WCID_KEY(idx) + i * 4, 0);
-	rf_2a4m1_reg_write(dev, MT_WCID_IV(idx), 0x20000001u);	/* ExtIV, KeyID 0 */
-	rf_2a4m1_reg_write(dev, MT_WCID_IV(idx) + 4, 0);
-	attr = MT_WCID_ATTR_PAIRWISE |
-	       ((u32)(MT_CIPHER_AES_CCMP & 7) << MT_WCID_ATTR_PKEY_MODE_SHIFT);
-	rf_2a4m1_reg_write(dev, MT_WCID_ATTR(idx), attr);
+	if (sw_gcmp) {
+		rf_2a4m1_reg_write(dev, MT_WCID_ATTR(idx), 0);
+		atomic64_set(&dev->sw_tx_pn, 0);
+	} else {
+		for (i = 0; i < 4; i++)		/* 16-B TK in the low half ... */
+			rf_2a4m1_reg_write(dev, MT_WCID_KEY(idx) + i * 4,
+					   get_unaligned_le32(tk + i * 4));
+		for (i = 4; i < 8; i++)		/* ... high half zeroed */
+			rf_2a4m1_reg_write(dev, MT_WCID_KEY(idx) + i * 4, 0);
+		rf_2a4m1_reg_write(dev, MT_WCID_IV(idx), 0x20000001u);	/* ExtIV, KeyID 0 */
+		rf_2a4m1_reg_write(dev, MT_WCID_IV(idx) + 4, 0);
+		attr = MT_WCID_ATTR_PAIRWISE |
+		       ((u32)(MT_CIPHER_AES_CCMP & 7) << MT_WCID_ATTR_PKEY_MODE_SHIFT);
+		rf_2a4m1_reg_write(dev, MT_WCID_ATTR(idx), attr);
+	}
 	rf_2a4m1_reg_rmw(dev, MT_WCID_DROP(idx), MT_WCID_DROP_MASK(idx), 0);
 
 	memcpy(dev->hw_tk, tk, sizeof(dev->hw_tk));
@@ -9666,8 +9885,10 @@ int rf_2a4m1_usb_hw_data_tx(struct rf_2a4m1_dev *dev, const u8 *eth,
 	struct rf_2a4m1_mpdu m;
 	struct rf_2a4m1_tx_params tp;
 	const u8 *da, *payload;
-	unsigned int plen, o;
+	unsigned int plen, o, hdr_len;
 	u16 ethertype, sc;
+	bool use_4addr, use_qos;
+	u8 up;
 	u8 *frame;
 	int ret;
 
@@ -9675,60 +9896,144 @@ int rf_2a4m1_usb_hw_data_tx(struct rf_2a4m1_dev *dev, const u8 *eth,
 		return -ENODEV;
 	if (eth_len < ETH_HLEN)
 		return -EINVAL;
+	up = rf_2a4m1_eth_to_up(eth, eth_len);
+	use_4addr = dev->wdev.use_4addr;
+	use_qos = dev->sme.qos_enabled;
+	hdr_len = (use_4addr ? 30u : 24u) + (use_qos ? 2u : 0u);
 	plen = eth_len - ETH_HLEN;
-	/* 24 hdr + 8 LLC/SNAP + payload + TXWI + DMA framing under the ATOMIC buf. */
-	if (24 + 8 + plen + MT7601U_TXWI_SIZE + 8 > RF_2A4M1_TX_BUF_SZ)
+	/* hdr_len + 8 LLC/SNAP + payload + TXWI + DMA framing under the ATOMIC buf. */
+	if (hdr_len + 8 + plen + MT7601U_TXWI_SIZE + 8 > RF_2A4M1_TX_BUF_SZ)
 		return -EMSGSIZE;
 
 	da        = eth;			/* 802.3 dest -> A3 (DA) */
 	ethertype = ((u16)eth[12] << 8) | eth[13];
 	payload   = eth + ETH_HLEN;
 
-	frame = kmalloc(24 + 8 + plen, GFP_ATOMIC);
+	frame = kmalloc(hdr_len + 8 + plen, GFP_ATOMIC);
 	if (!frame)
 		return -ENOMEM;
 
-	frame[0] = 0x08;			/* Type=Data(2), subtype 0 */
-	frame[1] = 0x01 | 0x40;			/* toDS + Protected */
-	frame[2] = 0; frame[3] = 0;		/* Duration -- HW fills it */
-	ether_addr_copy(frame + 4,  dev->hw_peer);	/* A1 = RA = BSSID */
-	ether_addr_copy(frame + 10, dev->macaddr.a);	/* A2 = TA = us    */
-	ether_addr_copy(frame + 16, da);		/* A3 = DA         */
 	sc = (u16)(dev->data_seq++ << 4);		/* seqno << 4, frag 0 */
-	put_unaligned_le16(sc, frame + 22);
-	o = 24;
-	frame[o++] = 0xaa; frame[o++] = 0xaa; frame[o++] = 0x03;	/* LLC/SNAP */
-	frame[o++] = 0x00; frame[o++] = 0x00; frame[o++] = 0x00;
-	frame[o++] = (u8)(ethertype >> 8);
-	frame[o++] = (u8)(ethertype & 0xff);
-	if (plen)
-		memcpy(frame + o, payload, plen);
-	o += plen;
+	if (use_4addr) {
+		rf_2a4m1_mac_addr ra, ta;
+		int wlen;
+
+		memcpy(ra.a, dev->hw_peer, ETH_ALEN);
+		memcpy(ta.a, dev->macaddr.a, ETH_ALEN);
+		wlen = rf_2a4m1_wds_encap_eth(eth, eth_len, &ra, &ta, sc,
+					      use_qos, (u16)(up & 7u),
+					      frame, hdr_len + 8 + plen);
+		if (wlen <= 0) {
+			kfree(frame);
+			return -EINVAL;
+		}
+		frame[1] |= 0x40;		/* Protected */
+		o = (unsigned int)wlen;
+	} else {
+		frame[0] = use_qos ? 0x88 : 0x08;	/* QoS-Data or Data */
+		frame[1] = 0x01 | 0x40;		/* toDS + Protected */
+		frame[2] = 0; frame[3] = 0;	/* Duration -- HW fills it */
+		ether_addr_copy(frame + 4,  dev->hw_peer);	/* A1 = RA = BSSID */
+		ether_addr_copy(frame + 10, dev->macaddr.a);	/* A2 = TA = us    */
+		ether_addr_copy(frame + 16, da);		/* A3 = DA         */
+		put_unaligned_le16(sc, frame + 22);
+		o = 24;
+		if (use_qos) {
+			put_unaligned_le16((u16)(up & 7u), frame + o);
+			o += 2;
+		}
+		frame[o++] = 0xaa; frame[o++] = 0xaa; frame[o++] = 0x03;	/* LLC/SNAP */
+		frame[o++] = 0x00; frame[o++] = 0x00; frame[o++] = 0x00;
+		frame[o++] = (u8)(ethertype >> 8);
+		frame[o++] = (u8)(ethertype & 0xff);
+		if (plen)
+			memcpy(frame + o, payload, plen);
+		o += plen;
+	}
 
 	memset(&tp, 0, sizeof(tp));
 	tp.wcid     = dev->hw_wcid;	/* TXWI.wcid = pairwise slot */
 	tp.key_slot = dev->hw_wcid;	/* != 0xff => WIV=0 => chip encrypts */
-	tp.ac       = 1;		/* AC_BE */
-	if (rf_2a4m1_tx_rate_adapt && !is_multicast_ether_addr(da)) {
-		u8 mcs;
-		u8 mask;
+	{
+		u8 pc = rf_2a4m1_sme_pairwise_cipher(&dev->sme);
+
+		if (pc == RF_2A4M1_PMF_CIPHER_GCMP128 ||
+		    pc == RF_2A4M1_PMF_CIPHER_GCMP256) {
+			size_t cap = o + 24;
+			u8 *enc;
+			size_t elen;
+			u64 pn;
+
+			if (cap + MT7601U_TXWI_SIZE + 8 > RF_2A4M1_TX_BUF_SZ) {
+				kfree(frame);
+				return -EMSGSIZE;
+			}
+			enc = kmalloc(cap, GFP_ATOMIC);
+			if (!enc) {
+				kfree(frame);
+				return -ENOMEM;
+			}
+			pn = (u64)atomic64_inc_return(&dev->sw_tx_pn);
+			elen = (pc == RF_2A4M1_PMF_CIPHER_GCMP256)
+			       ? rf_2a4m1_gcmp256_encrypt_mpdu(enc, cap, frame, hdr_len,
+							       frame + hdr_len, o - hdr_len,
+							       dev->sme.installed_tk,
+							       0, pn)
+			       : rf_2a4m1_gcmp_encrypt_mpdu(enc, cap, frame, hdr_len,
+							    frame + hdr_len, o - hdr_len,
+							    dev->sme.installed_tk,
+							    0, pn);
+			kfree(frame);
+			if (!elen) {
+				kfree(enc);
+				return -EIO;
+			}
+			frame = enc;
+			o = (unsigned int)elen;
+			tp.key_slot = 0xff;	/* WIV=1 => pre-encrypted GCMP MPDU */
+		}
+	}
+	tp.ac       = rf_2a4m1_qos_up_to_ac(up);
+	tp.tid      = use_qos ? (up & 7u) : 0xffu;
+	if (!is_multicast_ether_addr(da)) {
+		u8 mcs, mcs_mask;
+		u32 leg_mask;
 
 		spin_lock_bh(&dev->link_lock);
 		mcs = dev->tx_rc.cur_mcs;
-		mask = dev->tx_mcs_mask ? dev->tx_mcs_mask : 0xffu;
+		mcs_mask = dev->tx_mcs_mask;
+		leg_mask = dev->tx_legacy_mask;
 		spin_unlock_bh(&dev->link_lock);
-		if (!(mask & BIT(mcs & 7u))) {
-			int hi = fls(mask) - 1;
-			mcs = (hi >= 0) ? (u8)hi : 0u;
+
+		if (mcs_mask && (rf_2a4m1_tx_rate_adapt || !leg_mask ||
+				 mcs_mask != 0xffu)) {
+			if (!(mcs_mask & BIT(mcs & 7u))) {
+				int hi = fls(mcs_mask) - 1;
+				mcs = (hi >= 0) ? (u8)hi : 0u;
+			}
+			tp.mcs      = mcs;
+			tp.gen      = RF_2A4M1_HAL_GEN_HT;
+			tp.phy_mode = RF_2A4M1_HAL_PHY_HT;
+		} else if (leg_mask && (leg_mask != 0xfffu || !mcs_mask)) {
+			int bit = fls(leg_mask) - 1;
+
+			tp.gen = RF_2A4M1_HAL_GEN_LEGACY;
+			if (bit >= 4) {
+				tp.phy_mode = RF_2A4M1_HAL_PHY_OFDM;
+				tp.mcs      = (u8)(bit - 4);
+			} else {
+				tp.phy_mode = RF_2A4M1_HAL_PHY_CCK;
+				tp.mcs      = (u8)(bit >= 0 ? bit : 0);
+			}
+		} else {
+			tp.gen      = RF_2A4M1_HAL_GEN_LEGACY;
+			tp.phy_mode = RF_2A4M1_HAL_PHY_OFDM;	/* OFDM 6 Mbps -- robust */
 		}
-		tp.mcs      = mcs;
-		tp.gen      = RF_2A4M1_HAL_GEN_HT;
-		tp.phy_mode = RF_2A4M1_HAL_PHY_HT;
 	} else {
 		tp.gen      = RF_2A4M1_HAL_GEN_LEGACY;
 		tp.phy_mode = RF_2A4M1_HAL_PHY_OFDM;	/* OFDM 6 Mbps -- robust */
 	}
-	tp.bw_mhz   = 20;
+	tp.bw_mhz   = (dev->cur_bw == 40 && tp.phy_mode == RF_2A4M1_HAL_PHY_HT) ? 40 : 20;
 	tp.n_ss     = 1;
 	/* Stamp the encrypted-class pktid so the MAC posts a TX-status report we
 	 * can read back: this is the frame whose ACK/no-ACK is the decisive datum
@@ -10503,6 +10808,33 @@ static void rf_2a4m1_stat_worker(struct work_struct *w)
 			 atomic_read(&dev->rx_frn_phy[0]), atomic_read(&dev->rx_frn_phy[1]),
 			 atomic_read(&dev->rx_frn_phy[2]), atomic_read(&dev->rx_frn_phy[3]));
 	}
+	if (dev->hw_inited && dev->sta_linked && !dev->scanning &&
+	    !READ_ONCE(dev->roc_active)) {
+		s32 new_cap = 0;
+		bool step_cap;
+
+		spin_lock_bh(&dev->link_lock);
+		step_cap = rf_2a4m1_rf_freq_cal_step(&dev->freq_cal, &new_cap);
+		spin_unlock_bh(&dev->link_lock);
+		if (step_cap)
+			(void)rf_2a4m1_rf_wr(dev, 0, 12, (u8)new_cap);
+
+		if ((++dev->cal_tick_div % 30u) == 0u) {
+			int temp = rf_2a4m1_read_bootup_temp(dev);
+
+			if (temp >= 0) {
+				s32 comp = rf_2a4m1_rf_tssi_update(
+					&dev->tssi_loop, 0, (s8)temp);
+				int backoff = (comp < 0) ? (int)(-comp) : 0;
+
+				mutex_lock(&dev->txpwr_lock);
+				rf_2a4m1_txpwr_set_thermal_backoff(&dev->txpwr,
+								   backoff);
+				rf_2a4m1_usb_apply_tx_power_locked(dev);
+				mutex_unlock(&dev->txpwr_lock);
+			}
+		}
+	}
 	if (dev->stat_polling)
 		schedule_delayed_work(&dev->stat_work,
 				      msecs_to_jiffies(RF_2A4M1_STAT_POLL_MS));
@@ -10603,7 +10935,7 @@ void rf_2a4m1_usb_bogus_bssid_probe(struct rf_2a4m1_dev *dev)
 	tp.ac       = 1;			/* AC_BE */
 	tp.gen      = RF_2A4M1_HAL_GEN_LEGACY;
 	tp.phy_mode = RF_2A4M1_HAL_PHY_OFDM;
-	tp.bw_mhz   = 20;
+	tp.bw_mhz   = (dev->cur_bw == 40 && tp.phy_mode == RF_2A4M1_HAL_PHY_HT) ? 40 : 20;
 	tp.n_ss     = 1;
 	tp.pktid    = RF_2A4M1_PID_BOGUS;
 
@@ -10657,7 +10989,8 @@ static int rf_2a4m1_op_set_channel(struct rf_2a4m1_hal *h,
 	ch = ((int)c->center_mhz - 2407) / 5;
 	if (ch < 1 || ch > 13)
 		return -EINVAL;
-	return rf_2a4m1_do_set_channel(dev, ch);
+	return rf_2a4m1_do_set_channel_bw(dev, ch, c->width_mhz == 40 ? 40 : 20,
+					  c->primary_idx > 0);
 }
 
 /* The SME builds its EAPOL answers in the clear. During a rekey the AP takes them encrypted
@@ -10805,8 +11138,16 @@ static int rf_2a4m1_op_tx(struct rf_2a4m1_hal *h, struct rf_2a4m1_mpdu *m,
 	/*
 	 * Async: this runs in softirq when the core answers a received frame.
 	 * On success @frame belongs to the completion handler.
+	 * Route tp->ac (0=BK, 1=BE, 2=VI, 3=VO) to MT7601U's 4 hardware EDCA
+	 * bulk-OUT endpoints (1..4).
 	 */
-	ret = rf_2a4m1_bulk_out_async(dev, RF_2A4M1_EP_OUT_DATA, frame, out_len, 0);
+	{
+		int ep_idx = (tp->ac <= 3 && (1 + (int)tp->ac) < dev->n_out)
+			     ? (1 + (int)tp->ac)
+			     : RF_2A4M1_EP_OUT_DATA;
+
+		ret = rf_2a4m1_bulk_out_async(dev, ep_idx, frame, out_len, 0);
+	}
 	if (ret)
 		kfree(frame);
 	return ret;
@@ -12343,7 +12684,7 @@ static int rf_2a4m1_ap_data_tx_send(struct rf_2a4m1_dev *dev, const u8 *eth,
 	memset(&tp, 0, sizeof(tp));
 	tp.wcid = 0xff;
 	tp.key_slot = 0xff;
-	tp.ac = 1;
+	tp.ac = rf_2a4m1_eth_to_ac(eth, eth_len);
 	tp.gen = RF_2A4M1_HAL_GEN_LEGACY;
 	tp.phy_mode = RF_2A4M1_HAL_PHY_OFDM;
 	tp.bw_mhz = 20;
@@ -13238,7 +13579,9 @@ int rf_2a4m1_ap_start(struct rf_2a4m1_dev *dev, struct net_device *ndev,
 	if (s->chandef.chan->band != NL80211_BAND_2GHZ)
 		return -EINVAL;
 	ch = ieee80211_frequency_to_channel(s->chandef.chan->center_freq);
-	ret = rf_2a4m1_do_set_channel(dev, ch);
+	ret = rf_2a4m1_do_set_channel_bw(dev, ch,
+					 s->chandef.width == NL80211_CHAN_WIDTH_40 ? 40 : 20,
+					 s->chandef.center_freq1 < s->chandef.chan->center_freq);
 	if (ret)
 		return ret;
 	mac = ndev->dev_addr;
