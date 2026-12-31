@@ -1395,9 +1395,10 @@ static void rf_2a4m1_aes_ccm(const uint8_t rf_2a4m1_key[16], const uint8_t nonce
 
 	rf_2a4m1_aes128_init(&c, rf_2a4m1_key);
 
-	/* Pack B0 and A0 together in one 4-block bitsliced AES call:
-	 *   B0 = flags ‖ nonce ‖ big-endian m-data length (M' = (8-2)/2 = 3)
-	 *   A0 = (L-1) ‖ nonce ‖ 0…0 */
+	/* Pack B0, A0, and (for decrypt) A1 together in one 4-block bitsliced AES call:
+	 *   lane 0: B0 = flags ‖ nonce ‖ big-endian m-data length (M' = (8-2)/2 = 3)
+	 *   lane 1: A0 = (L-1) ‖ nonce ‖ 0…0
+	 *   lane 2: A1 = (L-1) ‖ nonce ‖ 0…1 (pre-computed first keystream block for decrypt) */
 	memset(ctr4, 0, sizeof ctr4);
 	ctr4[0] = (uint8_t)(((adata_len != 0) << 6) | (((RF_2A4M1_CCM_M - 2) >> 1) << 3) | (L - 1));
 	memcpy(&ctr4[1], nonce, nonce_len);
@@ -1412,6 +1413,11 @@ static void rf_2a4m1_aes_ccm(const uint8_t rf_2a4m1_key[16], const uint8_t nonce
 	memcpy(&ctr[1], nonce, nonce_len);
 	memset(&ctr[nonce_len + 1], 0, (size_t)(16 - nonce_len - 1));
 	memcpy(&ctr4[16], ctr, 16);
+	if (!encrypt && mdata_len > 0) {
+		for (int j = 15; j > nonce_len; j--)
+			if (++ctr[j]) break;
+		memcpy(&ctr4[32], ctr, 16);
+	}
 	rf_2a4m1_aes128_encrypt_4blocks(&c, ctr4, ks4);
 	memcpy(block, ks4, 16);                                /* X_1 = E(B0) */
 	memcpy(s0, ks4 + 16, 16);                              /* S_0 = E(A0) */
@@ -1428,63 +1434,51 @@ static void rf_2a4m1_aes_ccm(const uint8_t rf_2a4m1_key[16], const uint8_t nonce
 		if (blen != 0) { rf_2a4m1_aes128_encrypt_block(&c, block, block); blen = 0; }
 	}
 
-	size_t i = 0;
-	while (i + 64 <= mdata_len) {
-		for (int k = 0; k < 4; k++) {
+	/* Fused CBC-MAC + CTR pipeline: each 16-byte payload block runs the serial
+	 * CBC-MAC encryption (lane 0) in parallel with the independent CTR keystream
+	 * block (lane 1) in a single bitsliced AES call (4 calls per 64 B vs 5). */
+	memset(ctr4 + 32, 0, 32);
+	if (encrypt) {
+		for (size_t i = 0; i < mdata_len; i += 16) {
+			size_t n = (mdata_len - i < 16) ? (mdata_len - i) : 16;
+			uint8_t *mp = mdata + i;
+
+			for (size_t j = 0; j < n; j++)
+				block[j] ^= mp[j];
 			for (int j = 15; j > nonce_len; j--)
 				if (++ctr[j]) break;
-			memcpy(ctr4 + 16 * k, ctr, 16);
+			memcpy(ctr4, block, 16);
+			memcpy(ctr4 + 16, ctr, 16);
+			rf_2a4m1_aes128_encrypt_4blocks(&c, ctr4, ks4);
+			memcpy(block, ks4, 16);
+			for (size_t j = 0; j < n; j++)
+				mp[j] ^= ks4[16 + j];
 		}
-		rf_2a4m1_aes128_encrypt_4blocks(&c, ctr4, ks4);
-		for (int k = 0; k < 4; k++) {
-			const uint8_t *kp = ks4 + 16 * k;
-			uint8_t *mp = mdata + i + 16 * k;
-			for (int j = 0; j < 16; j++) {
-				uint8_t pbyte;
-				if (encrypt) {
-					pbyte = mp[j];
-					mp[j] = (uint8_t)(pbyte ^ kp[j]);
-				} else {
-					pbyte = (uint8_t)(mp[j] ^ kp[j]);
-					mp[j] = pbyte;
-				}
+	} else if (mdata_len > 0) {
+		uint8_t ks_cur[16];
+		memcpy(ks_cur, ks4 + 32, 16);                  /* E(A1) from initial call */
+		for (size_t i = 0; i < mdata_len; i += 16) {
+			size_t n = (mdata_len - i < 16) ? (mdata_len - i) : 16;
+			uint8_t *mp = mdata + i;
+
+			for (size_t j = 0; j < n; j++) {
+				uint8_t pbyte = (uint8_t)(mp[j] ^ ks_cur[j]);
+				mp[j] = pbyte;
 				block[j] ^= pbyte;
 			}
-			rf_2a4m1_aes128_encrypt_block(&c, block, block);
-		}
-		i += 64;
-	}
-
-	size_t rem = mdata_len - i;
-	if (rem > 0) {
-		if (rem > 16) {
-			size_t nblks = (rem + 15) / 16;
-			memset(ctr4, 0, sizeof ctr4);
-			for (size_t k = 0; k < nblks && k < 4; k++) {
+			if (i + 16 < mdata_len) {
 				for (int j = 15; j > nonce_len; j--)
 					if (++ctr[j]) break;
-				memcpy(ctr4 + 16 * k, ctr, 16);
-			}
-			rf_2a4m1_aes128_encrypt_4blocks(&c, ctr4, ks4);
-		} else {
-			for (int j = 15; j > nonce_len; j--)
-				if (++ctr[j]) break;
-			rf_2a4m1_aes128_encrypt_block(&c, ctr, ks4);
-		}
-		for (size_t r = 0; r < rem; r++) {
-			uint8_t pbyte;
-			if (encrypt) {
-				pbyte = mdata[i + r];
-				mdata[i + r] = (uint8_t)(pbyte ^ ks4[r]);
+				memcpy(ctr4, block, 16);
+				memcpy(ctr4 + 16, ctr, 16);
+				rf_2a4m1_aes128_encrypt_4blocks(&c, ctr4, ks4);
+				memcpy(block, ks4, 16);
+				memcpy(ks_cur, ks4 + 16, 16);
 			} else {
-				pbyte = (uint8_t)(mdata[i + r] ^ ks4[r]);
-				mdata[i + r] = pbyte;
+				rf_2a4m1_aes128_encrypt_block(&c, block, block);
 			}
-			if (blen == 16) { rf_2a4m1_aes128_encrypt_block(&c, block, block); blen = 0; }
-			block[blen++] ^= pbyte;                    /* CBC-MAC over the PLAINTEXT */
 		}
-		if (blen != 0)
-			rf_2a4m1_aes128_encrypt_block(&c, block, block);
+		rf_2a4m1_crypto_wipe(ks_cur, sizeof ks_cur);
 	}
 
 	/* tag = CBC-MAC ⊕ E(A_0). */
@@ -1696,7 +1690,7 @@ static void rf_2a4m1_aes256_ccm(const uint8_t rf_2a4m1_key[32], const uint8_t no
 
 	rf_2a4m1_aes256_init(&c, rf_2a4m1_key);
 
-	/* Pack B0 (M' = (16 - 2) / 2 = 7) and A0 in one 4-block bitsliced AES call. */
+	/* Pack B0 (M' = (16 - 2) / 2 = 7), A0, and (for decrypt) A1 in one 4-block call. */
 	memset(ctr4, 0, sizeof ctr4);
 	ctr4[0] = (uint8_t)(((adata_len != 0) << 6) | (((RF_2A4M1_CCMP256_MIC_LEN - 2) >> 1) << 3) | (L - 1));
 	memcpy(&ctr4[1], nonce, nonce_len);
@@ -1711,6 +1705,11 @@ static void rf_2a4m1_aes256_ccm(const uint8_t rf_2a4m1_key[32], const uint8_t no
 	memcpy(&ctr[1], nonce, nonce_len);
 	memset(&ctr[nonce_len + 1], 0, (size_t)(16 - nonce_len - 1));
 	memcpy(&ctr4[16], ctr, 16);
+	if (!encrypt && mdata_len > 0) {
+		for (int j = 15; j > nonce_len; j--)
+			if (++ctr[j]) break;
+		memcpy(&ctr4[32], ctr, 16);
+	}
 	rf_2a4m1_aes256_encrypt_4blocks(&c, ctr4, ks4);
 	memcpy(block, ks4, 16);
 	memcpy(s0, ks4 + 16, 16);
@@ -1726,63 +1725,48 @@ static void rf_2a4m1_aes256_ccm(const uint8_t rf_2a4m1_key[32], const uint8_t no
 		if (blen != 0) { rf_2a4m1_aes256_encrypt_block(&c, block, block); blen = 0; }
 	}
 
-	size_t i = 0;
-	while (i + 64 <= mdata_len) {
-		for (int k = 0; k < 4; k++) {
+	memset(ctr4 + 32, 0, 32);
+	if (encrypt) {
+		for (size_t i = 0; i < mdata_len; i += 16) {
+			size_t n = (mdata_len - i < 16) ? (mdata_len - i) : 16;
+			uint8_t *mp = mdata + i;
+
+			for (size_t j = 0; j < n; j++)
+				block[j] ^= mp[j];
 			for (int j = 15; j > nonce_len; j--)
 				if (++ctr[j]) break;
-			memcpy(ctr4 + 16 * k, ctr, 16);
+			memcpy(ctr4, block, 16);
+			memcpy(ctr4 + 16, ctr, 16);
+			rf_2a4m1_aes256_encrypt_4blocks(&c, ctr4, ks4);
+			memcpy(block, ks4, 16);
+			for (size_t j = 0; j < n; j++)
+				mp[j] ^= ks4[16 + j];
 		}
-		rf_2a4m1_aes256_encrypt_4blocks(&c, ctr4, ks4);
-		for (int k = 0; k < 4; k++) {
-			const uint8_t *kp = ks4 + 16 * k;
-			uint8_t *mp = mdata + i + 16 * k;
-			for (int j = 0; j < 16; j++) {
-				uint8_t pbyte;
-				if (encrypt) {
-					pbyte = mp[j];
-					mp[j] = (uint8_t)(pbyte ^ kp[j]);
-				} else {
-					pbyte = (uint8_t)(mp[j] ^ kp[j]);
-					mp[j] = pbyte;
-				}
+	} else if (mdata_len > 0) {
+		uint8_t ks_cur[16];
+		memcpy(ks_cur, ks4 + 32, 16);
+		for (size_t i = 0; i < mdata_len; i += 16) {
+			size_t n = (mdata_len - i < 16) ? (mdata_len - i) : 16;
+			uint8_t *mp = mdata + i;
+
+			for (size_t j = 0; j < n; j++) {
+				uint8_t pbyte = (uint8_t)(mp[j] ^ ks_cur[j]);
+				mp[j] = pbyte;
 				block[j] ^= pbyte;
 			}
-			rf_2a4m1_aes256_encrypt_block(&c, block, block);
-		}
-		i += 64;
-	}
-
-	size_t rem = mdata_len - i;
-	if (rem > 0) {
-		if (rem > 16) {
-			size_t nblks = (rem + 15) / 16;
-			memset(ctr4, 0, sizeof ctr4);
-			for (size_t k = 0; k < nblks && k < 4; k++) {
+			if (i + 16 < mdata_len) {
 				for (int j = 15; j > nonce_len; j--)
 					if (++ctr[j]) break;
-				memcpy(ctr4 + 16 * k, ctr, 16);
-			}
-			rf_2a4m1_aes256_encrypt_4blocks(&c, ctr4, ks4);
-		} else {
-			for (int j = 15; j > nonce_len; j--)
-				if (++ctr[j]) break;
-			rf_2a4m1_aes256_encrypt_block(&c, ctr, ks4);
-		}
-		for (size_t r = 0; r < rem; r++) {
-			uint8_t pbyte;
-			if (encrypt) {
-				pbyte = mdata[i + r];
-				mdata[i + r] = (uint8_t)(pbyte ^ ks4[r]);
+				memcpy(ctr4, block, 16);
+				memcpy(ctr4 + 16, ctr, 16);
+				rf_2a4m1_aes256_encrypt_4blocks(&c, ctr4, ks4);
+				memcpy(block, ks4, 16);
+				memcpy(ks_cur, ks4 + 16, 16);
 			} else {
-				pbyte = (uint8_t)(mdata[i + r] ^ ks4[r]);
-				mdata[i + r] = pbyte;
+				rf_2a4m1_aes256_encrypt_block(&c, block, block);
 			}
-			if (blen == 16) { rf_2a4m1_aes256_encrypt_block(&c, block, block); blen = 0; }
-			block[blen++] ^= pbyte;
 		}
-		if (blen != 0)
-			rf_2a4m1_aes256_encrypt_block(&c, block, block);
+		rf_2a4m1_crypto_wipe(ks_cur, sizeof ks_cur);
 	}
 
 	for (uint8_t j = 0; j < RF_2A4M1_CCMP256_MIC_LEN; j++)
