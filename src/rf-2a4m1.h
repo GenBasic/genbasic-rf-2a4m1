@@ -609,6 +609,15 @@ struct rf_2a4m1_dev {
 	bool			probe_pending;
 	u64			probe_cookie;
 	u8			probe_addr[RF_2A4M1_ETH_ALEN];
+	/* Core-backed CQM RSSI monitor, multi-constraint TX power resolver,
+	 * HT MCS bitrate mask, 1T1R antenna mask, and monitor stealth state. */
+	struct rf_2a4m1_cqm_ctx   cqm;
+	struct rf_2a4m1_txpwr_ctx txpwr;
+	u8			tx_mcs_mask;
+	u32			tx_ant_mask;
+	u32			rx_ant_mask;
+	u32			saved_auto_rsp;
+	bool			auto_rsp_saved;
 	/* Data skbs that asked for SO_WIFI_STATUS. Completed from the FIFO. */
 	struct sk_buff_head	wifi_ack_q;
 	/* One MCU exchange at a time: a command empties the reply endpoint before it sends, so a
@@ -668,6 +677,14 @@ struct rf_2a4m1_dev {
 	int			ps_timeout;
 	bool			tx_power_limited;
 	int			tx_power_limit_dbm;
+	u32			rts_threshold;
+	u32			frag_threshold;
+	/* Off-channel Remain-on-Channel (ROC) for P2P / DPP / GAS Action frames. */
+	struct delayed_work	roc_work;
+	struct ieee80211_channel *roc_chan;
+	u64			roc_cookie;
+	int			roc_saved_ch;
+	bool			roc_active;
 
 	/*
 	 * Scan (cfg80211 .scan): a glue-driven channel-hop sweep TXes
@@ -1134,6 +1151,11 @@ int rf_2a4m1_ap_pmf_tx_prepare(struct rf_2a4m1_dev *dev, const u8 *buf,
 /* 0: deliver frame as given. 1: deliver *out (caller kfree's). -1: drop. */
 int rf_2a4m1_ap_pmf_rx_open(struct rf_2a4m1_dev *dev, const u8 *frame, u16 len,
 			    u8 **out, u16 *out_len);
+void rf_2a4m1_roc_work(struct work_struct *w);
+void rf_2a4m1_sta_rx_mgmt(struct rf_2a4m1_dev *dev, const u8 *frame, u16 len,
+			  int rssi_dbm);
+void rf_2a4m1_sme_action_rx_cb(void *ctx, const u8 *hdr, const u8 *body,
+			       size_t len);
 /* AP management TX through op_tx. no_ack is multicast or dont_wait_for_ack. */
 int rf_2a4m1_ap_mgmt_submit(struct rf_2a4m1_dev *dev, const u8 *buf,
 			    size_t len, bool no_ack);

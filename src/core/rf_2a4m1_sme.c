@@ -422,7 +422,8 @@ static void rf_2a4m1_tx_mgmt_to(struct rf_2a4m1_sme *s, uint8_t type, const rf_2
 		                         RF_2A4M1_WLAN_STATUS_SUCCESS);
 		break;
 	case RF_2A4M1_F_ASSOC_REQ:
-		n = rf_2a4m1_mgmt_build_assoc_req(f, sizeof f, da, &s->self, sc, rf_2a4m1_sme_cap_info(),
+		n = rf_2a4m1_mgmt_build_assoc_req(f, sizeof f, da, &s->self, sc,
+		                         rf_2a4m1_sme_cap_info() | (s->assoc_rm ? 1u << 12 : 0) /* Radio Measurement */,
 		                         RF_2A4M1_SME_LISTEN_INTERVAL, s->ssid, s->ssid_len,
 		                         rates, sizeof rf_2a4m1_supp_rates_11g,
 		                         /*rsn=*/NULL, 0, ie, (uint8_t)ie_len);
@@ -565,6 +566,10 @@ static void rf_2a4m1_tx_assoc_req(struct rf_2a4m1_sme *s)
 			s->owe_dh_tx++;
 		}
 	}
+	if (s->assoc_ies_len && n + s->assoc_ies_len <= sizeof ie) {
+		memcpy(&ie[n], s->assoc_ies, s->assoc_ies_len);
+		n += s->assoc_ies_len;
+	}
 	if (s->qos_advertise)
 		n += rf_2a4m1_wmm_info_build(&ie[n], sizeof ie - n, 0x00 /* STA QoS Info: U-APSD off */);
 	n = rf_2a4m1_gencap_build_caps(s, ie, sizeof ie, n);   
@@ -646,12 +651,49 @@ void rf_2a4m1_sme_tx_assoc_req(struct rf_2a4m1_sme *s)
 	s->assoc_resend_fn = rf_2a4m1_assoc_resend;
 }
 
+void rf_2a4m1_sme_set_assoc_ies(struct rf_2a4m1_sme *s, const uint8_t *ies, size_t len)
+{
+	size_t i;
+	bool rm = false;
+
+	s->assoc_ies_len = 0;
+	s->assoc_rm = false;
+	if (!ies || !len || len > sizeof s->assoc_ies)
+		return;
+	for (i = 0; i < len; i += 2u + ies[i + 1]) {
+		if (len - i < 2 || !ies[i + 1] || 2u + ies[i + 1] > len - i)
+			return;
+		if (ies[i] != 59 && ies[i] != 70 && ies[i] != 127)
+			return;
+		rm |= ies[i] == 70;
+	}
+	memcpy(s->assoc_ies, ies, len);
+	s->assoc_ies_len = (uint8_t)len;
+	s->assoc_rm = rm;
+}
+
+void rf_2a4m1_sme_set_action_rx(struct rf_2a4m1_sme *s, sme_action_rx_fn fn, void *ctx)
+{
+	s->action_rx = fn;
+	s->action_rx_ctx = ctx;
+}
+
+rf_2a4m1_s8021x_status rf_2a4m1_sme_tx_action_body(struct rf_2a4m1_sme *s, const uint8_t *body, size_t len)
+{
+	if (s->role != RF_2A4M1_SME_ROLE_STA || s->state != RF_2A4M1_SME_CONNECTED)
+		return RF_2A4M1_S8021X_ERR_STATE;
+	if (!body || len < 2 || len > RF_2A4M1_SME_ACTION_BODY_MAX)
+		return RF_2A4M1_S8021X_ERR_INVAL;
+	rf_2a4m1_sme_tx_action_dot11(s, body, len);
+	return RF_2A4M1_S8021X_OK;
+}
+
 void rf_2a4m1_sme_tx_action_dot11(struct rf_2a4m1_sme *s, const uint8_t *body, size_t body_len)
 {
 	uint8_t hdr[24], out[256];
 	uint16_t sc = rf_2a4m1_sme_next_seq(s);
 
-	if (!body || body_len == 0 || body_len > 200)
+	if (!body || body_len == 0 || body_len > RF_2A4M1_SME_ACTION_BODY_MAX)
 		return;
 	memset(hdr, 0, sizeof hdr);
 	hdr[0] = (uint8_t)((RF_2A4M1_WLAN_FC_TYPE_MGMT << 2) | (RF_2A4M1_WLAN_FC_STYPE_ACTION << 4));
@@ -1407,7 +1449,7 @@ static void rf_2a4m1_rx_dot11_mgmt(struct rf_2a4m1_sme *s, const uint8_t *in, si
 	if (h->subtype == RF_2A4M1_WLAN_FC_STYPE_ACTION || h->subtype == 14 /* Action No Ack */) {
 		const uint8_t *abody = h->body;
 		size_t ablen = h->body_len;
-		uint8_t plain[128];
+		uint8_t plain[256];      /* a BSS Transition Management Request lists its candidates */
 		uint8_t view[RF_2A4M1_SME_RX_VIEW_MAX];
 		uint8_t cat, act;
 
@@ -1456,8 +1498,19 @@ static void rf_2a4m1_rx_dot11_mgmt(struct rf_2a4m1_sme *s, const uint8_t *in, si
 			else if (act == RF_2A4M1_PMF_SA_QUERY_RESPONSE)
 				type = RF_2A4M1_F_SA_QUERY_RESP;
 		}
-		if (!type)
-			return; /* unknown Action category — ignore */
+		if (!type) {
+			uint32_t sc = 0x10000u | in[22] | (uint32_t)in[23] << 8;
+
+			if (!s->action_rx || s->role != RF_2A4M1_SME_ROLE_STA || s->state != RF_2A4M1_SME_CONNECTED ||
+			    !rf_2a4m1_mac_eq(&h->addr1, &s->self) || !rf_2a4m1_mac_eq(&h->addr2, &s->peer))
+				return;
+			/* The AP repeats a frame whose ACK it missed: hand it up once. */
+			if ((in[1] & 0x08) && sc == s->action_rx_sc)
+				return;
+			s->action_rx_sc = sc;
+			s->action_rx(s->action_rx_ctx, in, abody, ablen);
+			return;
+		}
 		if (RF_2A4M1_SME_PFX_LEN + ablen > sizeof view)
 			return;
 		memset(view, 0, sizeof view);

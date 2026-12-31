@@ -19,9 +19,148 @@
 #define RF_2A4M1_NR_SUBELEM_CANDIDATE_PREF 3
 #define RF_2A4M1_RRM_BEACON_REQ_BODY 16
 #define RF_2A4M1_RRM_BEACON_REP_BODY 29
+#define RF_2A4M1_RRM_SUB_SSID       0
+#define RF_2A4M1_RRM_REQUEST_ENABLE             0x02
+#define RF_2A4M1_RRM_REQUEST_DURATION_MANDATORY 0x10
+#define RF_2A4M1_RRM_REPORT_EMPTY   3
+#define RF_2A4M1_RRM_HEARD_MAX      64
 
 /* file-local forward declarations */
+static int rf_2a4m1_txpwr_5g_subband(uint8_t ch);
 static void rf_2a4m1_ft_name_sha256(const uint8_t *msg, size_t len, uint8_t out[RF_2A4M1_FT_KEY_NAME_LEN]);
+
+void rf_2a4m1_cqm_init(struct rf_2a4m1_cqm_ctx *c)
+{
+	if (!c)
+		return;
+	memset(c, 0, sizeof(*c));
+	c->ewma_shift = 2u;       /* alpha = 1/4 */
+	c->bcn_miss_limit = 7u;
+	c->pkt_loss_limit = 32u;
+}
+
+void rf_2a4m1_cqm_reset_link(struct rf_2a4m1_cqm_ctx *c)
+{
+	if (!c)
+		return;
+	c->rssi_ewma_q3 = 0;
+	c->rssi_valid = false;
+	c->last_event_dbm = 0;
+	c->rssi_state = RF_2A4M1_CQM_RSSI_UNKNOWN;
+	c->bcn_miss_streak = 0;
+	c->bcn_loss_fired = false;
+	c->pkt_loss_streak = 0;
+	c->pkt_loss_fired = false;
+}
+
+void rf_2a4m1_cqm_set_rssi_config(struct rf_2a4m1_cqm_ctx *c, int32_t rssi_thold_dbm,
+                         uint32_t rssi_hyst_dbm)
+{
+	if (!c)
+		return;
+	c->range_enabled = false;
+	if (rssi_thold_dbm == 0) {
+		c->thold_enabled = false;
+		c->rssi_thold_dbm = 0;
+		c->rssi_hyst_dbm = 0;
+		c->rssi_state = RF_2A4M1_CQM_RSSI_UNKNOWN;
+		return;
+	}
+	c->thold_enabled = true;
+	c->rssi_thold_dbm = rssi_thold_dbm;
+	c->rssi_hyst_dbm = rssi_hyst_dbm;
+	c->rssi_state = RF_2A4M1_CQM_RSSI_UNKNOWN;
+}
+
+int32_t rf_2a4m1_cqm_rssi_dbm(const struct rf_2a4m1_cqm_ctx *c)
+{
+	int32_t v;
+
+	if (!c || !c->rssi_valid)
+		return 0;
+	v = c->rssi_ewma_q3;
+	/* Round to nearest integer dBm (symmetric for negative values). */
+	if (v >= 0)
+		return (v + 4) / 8;
+	return (v - 4) / 8;
+}
+
+enum rf_2a4m1_cqm_event rf_2a4m1_cqm_on_rssi(struct rf_2a4m1_cqm_ctx *c, int32_t rssi_dbm)
+{
+	int32_t sample_q3;
+	int32_t avg_dbm;
+	uint8_t sh;
+
+	if (!c)
+		return RF_2A4M1_CQM_EV_NONE;
+
+	/* Clamp absurd inputs to physical Wi-Fi RSSI bounds [-127, 0] dBm. */
+	if (rssi_dbm < -127)
+		rssi_dbm = -127;
+	else if (rssi_dbm > 0)
+		rssi_dbm = 0;
+
+	sample_q3 = rssi_dbm * 8;
+	sh = (c->ewma_shift >= 1u && c->ewma_shift <= 4u) ? c->ewma_shift : 2u;
+	if (!c->rssi_valid) {
+		c->rssi_ewma_q3 = sample_q3;
+		c->rssi_valid = true;
+	} else {
+		int32_t diff = sample_q3 - c->rssi_ewma_q3;
+		int32_t step = (diff >= 0) ? (diff >> sh) : -((-diff) >> sh);
+
+		if (step == 0 && diff != 0)
+			step = (diff > 0) ? 1 : -1;
+		c->rssi_ewma_q3 += step;
+	}
+
+	avg_dbm = rf_2a4m1_cqm_rssi_dbm(c);
+
+	if (c->range_enabled) {
+		if (avg_dbm < c->range_low_dbm && c->rssi_state != RF_2A4M1_CQM_RSSI_LOW) {
+			c->rssi_state = RF_2A4M1_CQM_RSSI_LOW;
+			c->last_event_dbm = avg_dbm;
+			c->ev_low_count++;
+			return RF_2A4M1_CQM_EV_RSSI_LOW;
+		}
+		if (avg_dbm > c->range_high_dbm && c->rssi_state != RF_2A4M1_CQM_RSSI_HIGH) {
+			c->rssi_state = RF_2A4M1_CQM_RSSI_HIGH;
+			c->last_event_dbm = avg_dbm;
+			c->ev_high_count++;
+			return RF_2A4M1_CQM_EV_RSSI_HIGH;
+		}
+		return RF_2A4M1_CQM_EV_NONE;
+	}
+
+	if (!c->thold_enabled)
+		return RF_2A4M1_CQM_EV_NONE;
+
+	{
+		int32_t hyst = (c->rssi_hyst_dbm > 60u) ? 60 : (int32_t)c->rssi_hyst_dbm;
+
+		if (avg_dbm < c->rssi_thold_dbm) {
+			if (c->rssi_state != RF_2A4M1_CQM_RSSI_LOW &&
+			    (c->rssi_state == RF_2A4M1_CQM_RSSI_UNKNOWN ||
+			     avg_dbm <= c->last_event_dbm - hyst)) {
+				c->rssi_state = RF_2A4M1_CQM_RSSI_LOW;
+				c->last_event_dbm = avg_dbm;
+				c->ev_low_count++;
+				return RF_2A4M1_CQM_EV_RSSI_LOW;
+			}
+		} else if (avg_dbm >= c->rssi_thold_dbm) {
+			if (c->rssi_state != RF_2A4M1_CQM_RSSI_HIGH &&
+			    (c->rssi_state == RF_2A4M1_CQM_RSSI_UNKNOWN ||
+			     avg_dbm >= c->last_event_dbm + hyst)) {
+				c->rssi_state = RF_2A4M1_CQM_RSSI_HIGH;
+				c->last_event_dbm = avg_dbm;
+				c->ev_high_count++;
+				return RF_2A4M1_CQM_EV_RSSI_HIGH;
+			}
+		}
+	}
+
+	return RF_2A4M1_CQM_EV_NONE;
+}
 
 static void rf_2a4m1_ft_name_sha256(const uint8_t *msg, size_t len, uint8_t out[RF_2A4M1_FT_KEY_NAME_LEN])
 {
@@ -518,5 +657,127 @@ bool rf_2a4m1_ric_response_parse(const uint8_t *in, size_t len, struct rf_2a4m1_
 	if (consumed)
 		*consumed = r.pos;                         /* was: p — total RIC-Response byte length */
 	return true;
+}
+
+static int rf_2a4m1_txpwr_5g_subband(uint8_t ch)
+{
+	if (ch >= 36u && ch <= 48u)
+		return 0; /* UNII-1 */
+	if (ch >= 52u && ch <= 64u)
+		return 1; /* UNII-2 */
+	if (ch >= 100u && ch <= 144u)
+		return 2; /* UNII-2e */
+	if (ch >= 149u && ch <= 165u)
+		return 3; /* UNII-3 */
+	return -1;
+}
+
+void rf_2a4m1_txpwr_init(struct rf_2a4m1_txpwr_ctx *t, int32_t chip_min_qdbm,
+                int32_t chip_max_2g_qdbm, int32_t chip_max_5g_qdbm)
+{
+	unsigned int i;
+
+	if (!t)
+		return;
+	memset(t, 0, sizeof(*t));
+	t->chip_min_qdbm = chip_min_qdbm;
+	t->chip_max_2g_qdbm = (chip_max_2g_qdbm >= chip_min_qdbm)
+		? chip_max_2g_qdbm : chip_min_qdbm;
+	t->chip_max_5g_qdbm = (chip_max_5g_qdbm >= chip_min_qdbm)
+		? chip_max_5g_qdbm : chip_min_qdbm;
+	for (i = 0; i < RF_2A4M1_TXPWR_2G_CH_MAX; i++)
+		t->reg_2g_qdbm[i] = RF_2A4M1_TXPWR_QDBM(20);
+	for (i = 0; i < RF_2A4M1_TXPWR_5G_SUBBANDS; i++)
+		t->reg_5g_qdbm[i] = RF_2A4M1_TXPWR_QDBM(20);
+	t->user_mode = RF_2A4M1_TXPWR_MODE_AUTO;
+}
+
+bool rf_2a4m1_txpwr_set_reg_chan(struct rf_2a4m1_txpwr_ctx *t, uint8_t ch, int32_t reg_qdbm)
+{
+	int sb;
+
+	if (!t || reg_qdbm < 0)
+		return false;
+	if (ch >= 1u && ch <= RF_2A4M1_TXPWR_2G_CH_MAX) {
+		t->reg_2g_qdbm[ch - 1u] = reg_qdbm;
+		return true;
+	}
+	sb = rf_2a4m1_txpwr_5g_subband(ch);
+	if (sb >= 0) {
+		t->reg_5g_qdbm[sb] = reg_qdbm;
+		return true;
+	}
+	return false;
+}
+
+void rf_2a4m1_txpwr_set_sar(struct rf_2a4m1_txpwr_ctx *t, enum rf_2a4m1_txpwr_band_idx band,
+                   bool enable, int32_t sar_qdbm)
+{
+	if (!t)
+		return;
+	if (band == RF_2A4M1_TXPWR_BAND_2G) {
+		t->sar_2g_set = enable;
+		t->sar_2g_qdbm = enable ? sar_qdbm : 0;
+	} else if (band == RF_2A4M1_TXPWR_BAND_5G) {
+		t->sar_5g_set = enable;
+		t->sar_5g_qdbm = enable ? sar_qdbm : 0;
+	}
+}
+
+void rf_2a4m1_txpwr_set_user(struct rf_2a4m1_txpwr_ctx *t, enum rf_2a4m1_txpwr_user_mode mode,
+                    int32_t user_qdbm)
+{
+	if (!t)
+		return;
+	t->user_mode = (uint8_t)mode;
+	t->user_qdbm = user_qdbm;
+}
+
+int32_t rf_2a4m1_txpwr_resolve_qdbm(const struct rf_2a4m1_txpwr_ctx *t, uint8_t ch,
+                           int32_t rate_offset_qdbm)
+{
+	int32_t hard_cap;
+	int32_t target;
+	int sb;
+
+	if (!t)
+		return 0;
+
+	if (ch >= 1u && ch <= RF_2A4M1_TXPWR_2G_CH_MAX) {
+		hard_cap = t->chip_max_2g_qdbm;
+		if (t->reg_2g_qdbm[ch - 1u] < hard_cap)
+			hard_cap = t->reg_2g_qdbm[ch - 1u];
+		if (t->sar_2g_set && t->sar_2g_qdbm < hard_cap)
+			hard_cap = t->sar_2g_qdbm;
+	} else {
+		sb = rf_2a4m1_txpwr_5g_subband(ch);
+		if (sb < 0)
+			return t->chip_min_qdbm;
+		hard_cap = t->chip_max_5g_qdbm;
+		if (t->reg_5g_qdbm[sb] < hard_cap)
+			hard_cap = t->reg_5g_qdbm[sb];
+		if (t->sar_5g_set && t->sar_5g_qdbm < hard_cap)
+			hard_cap = t->sar_5g_qdbm;
+	}
+
+	if (t->user_mode == RF_2A4M1_TXPWR_MODE_FIXED) {
+		target = t->user_qdbm;
+		if (target > hard_cap)
+			target = hard_cap;
+	} else if (t->user_mode == RF_2A4M1_TXPWR_MODE_LIMIT) {
+		target = (t->user_qdbm < hard_cap) ? t->user_qdbm : hard_cap;
+	} else {
+		target = hard_cap;
+	}
+
+	/* Apply per-rate offset (only downward or within hard_cap) + thermal backoff. */
+	target += rate_offset_qdbm;
+	if (target > hard_cap)
+		target = hard_cap;
+	target -= t->thermal_backoff_qdbm;
+
+	if (target < t->chip_min_qdbm)
+		target = t->chip_min_qdbm;
+	return target;
 }
 

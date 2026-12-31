@@ -1081,6 +1081,7 @@ int rf_2a4m1_usb_probe_setup(struct rf_2a4m1_dev *dev)
 	skb_queue_head_init(&dev->napi_queue);
 	INIT_WORK(&dev->rx_work, rf_2a4m1_rx_work);
 	INIT_DELAYED_WORK(&dev->ba_ro_work, rf_2a4m1_ba_ro_work);
+	INIT_DELAYED_WORK(&dev->roc_work, rf_2a4m1_roc_work);
 	dev->rx_ccmp_scratch = kmalloc(RF_2A4M1_RX_CCMP_SCRATCH_SZ, GFP_KERNEL);
 	if (dev->rx_ccmp_scratch)
 		dev->rx_ccmp_scratch_sz = RF_2A4M1_RX_CCMP_SCRATCH_SZ;
@@ -8848,6 +8849,22 @@ static void rf_2a4m1_rx_process_seg(struct rf_2a4m1_dev *dev,
 			spin_lock_bh(&dev->link_lock);
 			dev->peer_rssi = info.rssi;
 			dev->peer_rssi_valid = true;
+			if (dev->sta_linked && dev->ndev &&
+			    (info.data[0] & 0xfc) == IEEE80211_STYPE_BEACON) {
+				enum rf_2a4m1_cqm_event cev =
+					rf_2a4m1_cqm_on_rssi(&dev->cqm,
+							     (s32)info.rssi);
+
+				if (cev == RF_2A4M1_CQM_EV_RSSI_LOW ||
+				    cev == RF_2A4M1_CQM_EV_RSSI_HIGH)
+					cfg80211_cqm_rssi_notify(
+						dev->ndev,
+						cev == RF_2A4M1_CQM_EV_RSSI_LOW
+							? NL80211_CQM_RSSI_THRESHOLD_EVENT_LOW
+							: NL80211_CQM_RSSI_THRESHOLD_EVENT_HIGH,
+						rf_2a4m1_cqm_rssi_dbm(&dev->cqm),
+						GFP_ATOMIC);
+			}
 			/*
 			 * Capture the RX rate only from a UNICAST DATA frame the AP
 			 * sent to us (addr1 == our MAC).  A broadcast/multicast data
@@ -9100,6 +9117,22 @@ static void rf_2a4m1_rx_process_seg(struct rf_2a4m1_dev *dev,
 
 					rf_2a4m1_ap_rx_mgmt(dev, info.data,
 							    flen, rssi);
+				} else if (!dev->ap_up && dev->ndev &&
+					   dev->ndev->ieee80211_ptr &&
+					   dev->ndev->ieee80211_ptr->iftype ==
+					   NL80211_IFTYPE_STATION &&
+					   (sub == (IEEE80211_STYPE_ACTION >> 4) ||
+					    sub == (IEEE80211_STYPE_PROBE_REQ >> 4)) &&
+					   info.data && rxwi) {
+					u16 rate_w = get_unaligned_le16(rxwi +
+						MT_RXWI_OFF_RATE);
+					u8 gain = rxwi[MT_RXWI_OFF_GAIN];
+					u8 ant = rxwi[RF2A4M1_RXWI_OFF_ANT];
+					int rssi = rf_2a4m1_phy_rssi_dbm(dev,
+						rate_w, gain, ant);
+
+					rf_2a4m1_sta_rx_mgmt(dev, info.data,
+							     flen, rssi);
 				}
 				/*
 				 * Beacon / probe-response detail, incl. RSSI --
@@ -9677,9 +9710,18 @@ int rf_2a4m1_usb_hw_data_tx(struct rf_2a4m1_dev *dev, const u8 *eth,
 	tp.key_slot = dev->hw_wcid;	/* != 0xff => WIV=0 => chip encrypts */
 	tp.ac       = 1;		/* AC_BE */
 	if (rf_2a4m1_tx_rate_adapt && !is_multicast_ether_addr(da)) {
+		u8 mcs;
+		u8 mask;
+
 		spin_lock_bh(&dev->link_lock);
-		tp.mcs = dev->tx_rc.cur_mcs;
+		mcs = dev->tx_rc.cur_mcs;
+		mask = dev->tx_mcs_mask ? dev->tx_mcs_mask : 0xffu;
 		spin_unlock_bh(&dev->link_lock);
+		if (!(mask & BIT(mcs & 7u))) {
+			int hi = fls(mask) - 1;
+			mcs = (hi >= 0) ? (u8)hi : 0u;
+		}
+		tp.mcs      = mcs;
 		tp.gen      = RF_2A4M1_HAL_GEN_HT;
 		tp.phy_mode = RF_2A4M1_HAL_PHY_HT;
 	} else {
@@ -13456,16 +13498,47 @@ void rf_2a4m1_ap_open_rx_filter(struct rf_2a4m1_dev *dev, u32 stypes)
 		 stypes, rf_2a4m1_reg_read(dev, MT_RX_FILTR_CFG));
 }
 
+static bool rf2a4m1_monitor_stealth = true;
+module_param_named(monitor_stealth, rf2a4m1_monitor_stealth, bool, 0644);
+MODULE_PARM_DESC(monitor_stealth,
+		 "Disable hardware auto-ACK (MT_AUTO_RSP_CFG=0) in Monitor mode (default: Y)");
+
 void rf_2a4m1_apply_rx_filter(struct rf_2a4m1_dev *dev, bool monitor)
 {
 	u32 cfg = monitor ? RF2A4M1_RX_FILTR_MONITOR : (u32)rf2a4m1_rx_filter;
 
 	if (!dev || !dev->hw_inited)
 		return;
+	if (monitor && rf2a4m1_monitor_stealth) {
+		if (!dev->auto_rsp_saved) {
+			dev->saved_auto_rsp = rf_2a4m1_reg_read(dev, MT_AUTO_RSP_CFG);
+			dev->auto_rsp_saved = true;
+		}
+		rf_2a4m1_reg_write(dev, MT_AUTO_RSP_CFG, 0);
+	} else if (!monitor && dev->auto_rsp_saved) {
+		rf_2a4m1_reg_write(dev, MT_AUTO_RSP_CFG, dev->saved_auto_rsp);
+		dev->auto_rsp_saved = false;
+	}
 	rf_2a4m1_reg_write(dev, MT_RX_FILTR_CFG, cfg);
-	dev_info(dev->dev, "rx filter %s: RX_FILTR_CFG=0x%08x\n",
-		 monitor ? "monitor" : "iface", cfg);
+	dev_info(dev->dev, "rx filter %s: RX_FILTR_CFG=0x%08x stealth=%d\n",
+		 monitor ? "monitor" : "iface", cfg,
+		 (monitor && rf2a4m1_monitor_stealth) ? 1 : 0);
 }
+
+/* MT_RX_FILTR_CFG (0x1400) drop bits (bit=1 drops the frame class in HW). */
+#define MT_RX_FILTR_CFG_VER_ERR		BIT(4)
+#define MT_RX_FILTR_CFG_CFACK		BIT(8)
+#define MT_RX_FILTR_CFG_CFEND		BIT(9)
+#define MT_RX_FILTR_CFG_ACK		BIT(10)
+#define MT_RX_FILTR_CFG_CTS		BIT(11)
+#define MT_RX_FILTR_CFG_RTS		BIT(12)
+#define MT_RX_FILTR_CFG_PSPOLL		BIT(13)
+#define MT_RX_FILTR_CFG_BA		BIT(14)
+#define MT_RX_FILTR_CFG_BAR		BIT(15)
+#define MT_RX_FILTR_CFG_CTRL_RSV	BIT(16)
+/* Core hal.h pass_mask bits (HAL_RXF_CTRL=0x02, HAL_RXF_PROMISC=0x10). */
+#define RF_2A4M1_PASS_CTRL		0x02u
+#define RF_2A4M1_PASS_PROMISC		0x10u
 
 static int rf_2a4m1_op_set_rx_filter(struct rf_2a4m1_hal *h, u32 pass_mask)
 {
@@ -13474,12 +13547,21 @@ static int rf_2a4m1_op_set_rx_filter(struct rf_2a4m1_hal *h, u32 pass_mask)
 
 	if (!dev->hw_inited)
 		return -ENODEV;
-	/*
-	 * Drop hardware-error frames; accept everything else.  TODO: the
-	 * finer per-opmode drop bits (ACK/CTS/RTS/PS-Poll/BA/Ctrl-reserved) are
-	 * not yet mapped from the core's pass_mask onto MT_RX_FILTR_CFG.
-	 */
-	(void)pass_mask;
+	if (!(pass_mask & RF_2A4M1_PASS_PROMISC)) {
+		cfg |= MT_RX_FILTR_CFG_VER_ERR;
+		if (!(pass_mask & RF_2A4M1_PASS_CTRL)) {
+			cfg |= MT_RX_FILTR_CFG_CFACK |
+			       MT_RX_FILTR_CFG_CFEND |
+			       MT_RX_FILTR_CFG_ACK |
+			       MT_RX_FILTR_CFG_CTS |
+			       MT_RX_FILTR_CFG_RTS |
+			       MT_RX_FILTR_CFG_BA |
+			       MT_RX_FILTR_CFG_BAR |
+			       MT_RX_FILTR_CFG_CTRL_RSV;
+			if (!dev->ap_up)
+				cfg |= MT_RX_FILTR_CFG_PSPOLL;
+		}
+	}
 	rf_2a4m1_reg_write(dev, MT_RX_FILTR_CFG, cfg);
 	return 0;
 }
@@ -13506,23 +13588,51 @@ static int rf_2a4m1_op_calibrate(struct rf_2a4m1_hal *h,
 	}
 }
 
+/* MT7601U WMM / EDCA per-AC timing registers (BE=0, BK=1, VI=2, VO=3). */
+#define MT_WMM_AIFSN			0x0214
+#define MT_WMM_CWMIN			0x0218
+#define MT_WMM_CWMAX			0x021c
+#define MT_WMM_TXOP_BASE		0x0220
+#define MT_WMM_TXOP(_q)			(MT_WMM_TXOP_BASE + (((_q) / 2) << 2))
+#define MT_EDCA_CFG_BASE		0x1300
+#define MT_EDCA_CFG_AC(_q)		(MT_EDCA_CFG_BASE + ((_q) << 2))
+
 static int rf_2a4m1_op_set_lower_mac(struct rf_2a4m1_hal *h,
 				     const struct rf_2a4m1_lmac_cfg *cfg)
 {
+	/* core lmac_cfg.ac[] order is BK(0), BE(1), VI(2), VO(3);
+	 * MT7601U HW EDCA queue order is BE(0), BK(1), VI(2), VO(3). */
+	static const u8 ac_to_hwq[4] = { 1, 0, 2, 3 };
 	struct rf_2a4m1_dev *dev = h->priv;
-	u32 slot;
+	u32 slot, aifsn_reg = 0, cwmin_reg = 0, cwmax_reg = 0;
+	u32 txop_reg[2] = { 0, 0 };
+	int i;
 
 	if (!dev->hw_inited || !cfg)
 		return -ENODEV;
-	/* Slot time (backoff) + the XIFS/SIFS timing register. */
+	/* Slot time (backoff) + per-AC WMM/EDCA parameters. */
 	slot = rf_2a4m1_reg_read(dev, MT_BKOFF_SLOT_CFG) & ~0xffu;
 	rf_2a4m1_reg_write(dev, MT_BKOFF_SLOT_CFG, slot | (cfg->slot_us & 0xff));
-	/*
-	 * TODO: the per-AC EDCA queue parameters (cw_min/cw_max/aifsn/
-	 * txop in cfg->ac[4]) need the MT_EDCA_CFG_AC(n) register block, whose
-	 * offsets are not part of this bring-up's ported register set; only the
-	 * slot time is wired here.
-	 */
+
+	for (i = 0; i < 4; i++) {
+		u8 hwq = ac_to_hwq[i];
+		u32 aifsn = min_t(u32, cfg->ac[i].aifsn, 0x0fu);
+		u32 cwmin = cfg->ac[i].cw_min ? min_t(u32, fls(cfg->ac[i].cw_min), 0x0fu) : 4u;
+		u32 cwmax = cfg->ac[i].cw_max ? min_t(u32, fls(cfg->ac[i].cw_max), 0x0fu) : 10u;
+		u32 txop  = min_t(u32, cfg->ac[i].txop, 0xffu);
+		u32 edca  = txop | (aifsn << 8) | (cwmin << 12) | (cwmax << 16);
+
+		rf_2a4m1_reg_write(dev, MT_EDCA_CFG_AC(hwq), edca);
+		aifsn_reg |= aifsn << (hwq * 4);
+		cwmin_reg |= cwmin << (hwq * 4);
+		cwmax_reg |= cwmax << (hwq * 4);
+		txop_reg[hwq >> 1] |= ((u32)cfg->ac[i].txop & 0xffffu) << ((hwq & 1) * 16);
+	}
+	rf_2a4m1_reg_write(dev, MT_WMM_AIFSN, aifsn_reg);
+	rf_2a4m1_reg_write(dev, MT_WMM_CWMIN, cwmin_reg);
+	rf_2a4m1_reg_write(dev, MT_WMM_CWMAX, cwmax_reg);
+	rf_2a4m1_reg_write(dev, MT_WMM_TXOP(0), txop_reg[0]);
+	rf_2a4m1_reg_write(dev, MT_WMM_TXOP(2), txop_reg[1]);
 	return 0;
 }
 
