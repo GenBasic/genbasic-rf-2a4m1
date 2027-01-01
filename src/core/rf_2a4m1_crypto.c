@@ -31,6 +31,15 @@ typedef uint32_t rf_2a4m1_fe[8];
 struct rf_2a4m1_jac { rf_2a4m1_fe X, Y, Z; };
 struct rf_2a4m1_aff { rf_2a4m1_fe x, y; };
 #define RF_2A4M1_GCMP_AAD_MAX 30
+struct rf_2a4m1_ghash_lanes {
+	uint64_t b0, b1, b2, b3, b4;
+};
+struct rf_2a4m1_ghash_key {
+	uint64_t h0, h1;
+#ifdef __SIZEOF_INT128__
+	struct rf_2a4m1_ghash_lanes l0, l1, l01;
+#endif
+};
 struct rf_2a4m1_gcm_cipher {
 	int nr;                                         
 	union {
@@ -142,9 +151,12 @@ static inline void rf_2a4m1_bs64_sub_bytes(uint64_t b[8]);
 static inline void rf_2a4m1_bs64_tower_inv(const uint64_t t[8], uint64_t y[8]);
 static inline void rf_2a4m1_bs64_unpack(const uint64_t b[8], uint8_t out[64]);
 static inline void rf_2a4m1_bs_store_le64(uint8_t p[8], uint64_t v);
-static inline void rf_2a4m1_gcmp_clmul64(uint64_t a, uint64_t b,
-				uint64_t *r_lo, uint64_t *r_hi);
+static inline void rf_2a4m1_gcmp_clmul64_key(uint64_t a, uint64_t b,
+				    const struct rf_2a4m1_ghash_lanes *bl,
+				    uint64_t *r_lo, uint64_t *r_hi);
 static inline void rf_2a4m1_gcmp_put_be64(uint8_t p[8], uint64_t v);
+static inline void rf_2a4m1_ghash_key_init(struct rf_2a4m1_ghash_key *hk, uint64_t h0, uint64_t h1);
+static inline void rf_2a4m1_ghash_lanes_init(struct rf_2a4m1_ghash_lanes *l, uint64_t b);
 static int rf_2a4m1_bip_gmac_verify_impl(const uint8_t *frame, size_t frame_len,
                                 const uint8_t *igtk, bool aes256,
                                 uint64_t *replay_ctr, uint16_t *key_id_out);
@@ -247,9 +259,9 @@ static void rf_2a4m1_gcm_ghash(const uint8_t h[16],
                       const uint8_t *aad, size_t aad_len,
                       const uint8_t *ct, size_t ct_len, uint8_t out[16]);
 static void rf_2a4m1_gcm_j0(const uint8_t iv[12], uint8_t j0[16]);
-static void rf_2a4m1_ghash_blocks(uint64_t *y0, uint64_t *y1, uint64_t h0, uint64_t h1,
+static void rf_2a4m1_ghash_blocks(uint64_t *y0, uint64_t *y1, const struct rf_2a4m1_ghash_key *hk,
                          const uint8_t *data, size_t len);
-static void rf_2a4m1_ghash_mul(uint64_t *y0, uint64_t *y1, uint64_t h0, uint64_t h1);
+static void rf_2a4m1_ghash_mul(uint64_t *y0, uint64_t *y1, const struct rf_2a4m1_ghash_key *hk);
 static void rf_2a4m1_inc32(uint8_t ctr[16]);
 static void rf_2a4m1_inc_v(uint8_t v[CTR_DRBG_BLOCKLEN]);
 static void rf_2a4m1_jac_add(struct rf_2a4m1_jac *out, const struct rf_2a4m1_jac *a, const struct rf_2a4m1_jac *b);
@@ -3260,22 +3272,41 @@ static inline uint64_t rf_2a4m1_gcmp_rev64(uint64_t x)
 	return (x << 32) | (x >> 32);
 }
 
-static inline void rf_2a4m1_gcmp_clmul64(uint64_t a, uint64_t b,
-				uint64_t *r_lo, uint64_t *r_hi)
+static inline void rf_2a4m1_ghash_lanes_init(struct rf_2a4m1_ghash_lanes *l, uint64_t b)
+{
+	const uint64_t m0 = 0x1084210842108421ULL;
+	l->b0 = b & m0;
+	l->b1 = b & (m0 << 1);
+	l->b2 = b & (m0 << 2);
+	l->b3 = b & (m0 << 3);
+	l->b4 = b & (m0 << 4);
+}
+
+static inline void rf_2a4m1_ghash_key_init(struct rf_2a4m1_ghash_key *hk, uint64_t h0, uint64_t h1)
+{
+	hk->h0 = h0;
+	hk->h1 = h1;
+#ifdef __SIZEOF_INT128__
+	rf_2a4m1_ghash_lanes_init(&hk->l0, h0);
+	rf_2a4m1_ghash_lanes_init(&hk->l1, h1);
+	rf_2a4m1_ghash_lanes_init(&hk->l01, h0 ^ h1);
+#endif
+}
+
+static inline void rf_2a4m1_gcmp_clmul64_key(uint64_t a, uint64_t b,
+				    const struct rf_2a4m1_ghash_lanes *bl,
+				    uint64_t *r_lo, uint64_t *r_hi)
 {
 #ifdef __SIZEOF_INT128__
 	const uint64_t m0 = 0x1084210842108421ULL;
-	const uint64_t m1 = m0 << 1;
-	const uint64_t m2 = m0 << 2;
-	const uint64_t m3 = m0 << 3;
-	const uint64_t m4 = m0 << 4;
 	const __uint128_t M0 = ((__uint128_t)0x2108421084210842ULL << 64) | m0;
 	const __uint128_t M1 = M0 << 1;
 	const __uint128_t M2 = M0 << 2;
 	const __uint128_t M3 = M0 << 3;
 	const __uint128_t M4 = M0 << 4;
-	__uint128_t a0 = a & m0, a1 = a & m1, a2 = a & m2, a3 = a & m3, a4 = a & m4;
-	__uint128_t b0 = b & m0, b1 = b & m1, b2 = b & m2, b3 = b & m3, b4 = b & m4;
+	__uint128_t a0 = a & m0, a1 = a & (m0 << 1), a2 = a & (m0 << 2),
+		    a3 = a & (m0 << 3), a4 = a & (m0 << 4);
+	__uint128_t b0 = bl->b0, b1 = bl->b1, b2 = bl->b2, b3 = bl->b3, b4 = bl->b4;
 	__uint128_t z0 = ((a0 * b0) ^ (a1 * b4) ^ (a2 * b3) ^ (a3 * b2) ^ (a4 * b1)) & M0;
 	__uint128_t z1 = ((a0 * b1) ^ (a1 * b0) ^ (a2 * b4) ^ (a3 * b3) ^ (a4 * b2)) & M1;
 	__uint128_t z2 = ((a0 * b2) ^ (a1 * b1) ^ (a2 * b0) ^ (a3 * b4) ^ (a4 * b3)) & M2;
@@ -3283,6 +3314,7 @@ static inline void rf_2a4m1_gcmp_clmul64(uint64_t a, uint64_t b,
 	__uint128_t z4 = ((a0 * b4) ^ (a1 * b3) ^ (a2 * b2) ^ (a3 * b1) ^ (a4 * b0)) & M4;
 	__uint128_t z = z0 | z1 | z2 | z3 | z4;
 
+	(void)b;
 	*r_lo = (uint64_t)z;
 	*r_hi = (uint64_t)(z >> 64);
 #else
@@ -3292,6 +3324,7 @@ static inline void rf_2a4m1_gcmp_clmul64(uint64_t a, uint64_t b,
 	uint32_t ys[3] = { b0, b1, b0 ^ b1 };
 	uint64_t pr[3] = {0};
 
+	(void)bl;
 	for (int k = 0; k < 3; k++) {
 		uint64_t x0 = xs[k] & 0x11111111u;
 		uint64_t x1 = xs[k] & 0x22222222u;
@@ -3313,15 +3346,21 @@ static inline void rf_2a4m1_gcmp_clmul64(uint64_t a, uint64_t b,
 #endif
 }
 
-static void rf_2a4m1_ghash_mul(uint64_t *y0, uint64_t *y1, uint64_t h0, uint64_t h1)
+static void rf_2a4m1_ghash_mul(uint64_t *y0, uint64_t *y1, const struct rf_2a4m1_ghash_key *hk)
 {
 	uint64_t x0 = *y0, x1 = *y1;
 	uint64_t lo0, lo1, hi0, hi1, m0, m1;
 	uint64_t c0, c1, c2, c3;
 
-	rf_2a4m1_gcmp_clmul64(x0, h0, &lo0, &lo1);
-	rf_2a4m1_gcmp_clmul64(x1, h1, &hi0, &hi1);
-	rf_2a4m1_gcmp_clmul64(x0 ^ x1, h0 ^ h1, &m0, &m1);
+#ifdef __SIZEOF_INT128__
+	rf_2a4m1_gcmp_clmul64_key(x0, hk->h0, &hk->l0, &lo0, &lo1);
+	rf_2a4m1_gcmp_clmul64_key(x1, hk->h1, &hk->l1, &hi0, &hi1);
+	rf_2a4m1_gcmp_clmul64_key(x0 ^ x1, hk->h0 ^ hk->h1, &hk->l01, &m0, &m1);
+#else
+	rf_2a4m1_gcmp_clmul64_key(x0, hk->h0, NULL, &lo0, &lo1);
+	rf_2a4m1_gcmp_clmul64_key(x1, hk->h1, NULL, &hi0, &hi1);
+	rf_2a4m1_gcmp_clmul64_key(x0 ^ x1, hk->h0 ^ hk->h1, NULL, &m0, &m1);
+#endif
 	m0 ^= lo0 ^ hi0;
 	m1 ^= lo1 ^ hi1;
 	c0 = lo0;
@@ -3339,7 +3378,7 @@ static void rf_2a4m1_ghash_mul(uint64_t *y0, uint64_t *y1, uint64_t h0, uint64_t
 	*y1 = c1;
 }
 
-static void rf_2a4m1_ghash_blocks(uint64_t *y0, uint64_t *y1, uint64_t h0, uint64_t h1,
+static void rf_2a4m1_ghash_blocks(uint64_t *y0, uint64_t *y1, const struct rf_2a4m1_ghash_key *hk,
                          const uint8_t *data, size_t len)
 {
 	size_t full = len / 16;
@@ -3348,7 +3387,7 @@ static void rf_2a4m1_ghash_blocks(uint64_t *y0, uint64_t *y1, uint64_t h0, uint6
 		const uint8_t *p = data + b * 16;
 		*y0 ^= rf_2a4m1_gcmp_rev64(rf_2a4m1_gcmp_be64(p));
 		*y1 ^= rf_2a4m1_gcmp_rev64(rf_2a4m1_gcmp_be64(p + 8));
-		rf_2a4m1_ghash_mul(y0, y1, h0, h1);
+		rf_2a4m1_ghash_mul(y0, y1, hk);
 	}
 	size_t rem = len - full * 16;
 	if (rem) {
@@ -3357,7 +3396,7 @@ static void rf_2a4m1_ghash_blocks(uint64_t *y0, uint64_t *y1, uint64_t h0, uint6
 		memcpy(pad, data + full * 16, rem);
 		*y0 ^= rf_2a4m1_gcmp_rev64(rf_2a4m1_gcmp_be64(pad));
 		*y1 ^= rf_2a4m1_gcmp_rev64(rf_2a4m1_gcmp_be64(pad + 8));
-		rf_2a4m1_ghash_mul(y0, y1, h0, h1);
+		rf_2a4m1_ghash_mul(y0, y1, hk);
 		rf_2a4m1_crypto_wipe(pad, sizeof pad);
 	}
 }
@@ -3366,18 +3405,20 @@ static void rf_2a4m1_gcm_ghash(const uint8_t h[16],
                       const uint8_t *aad, size_t aad_len,
                       const uint8_t *ct, size_t ct_len, uint8_t out[16])
 {
-	uint64_t h0 = rf_2a4m1_gcmp_rev64(rf_2a4m1_gcmp_be64(h));
-	uint64_t h1 = rf_2a4m1_gcmp_rev64(rf_2a4m1_gcmp_be64(h + 8));
+	struct rf_2a4m1_ghash_key hk;
 	uint64_t y0 = 0, y1 = 0;
 
-	rf_2a4m1_ghash_blocks(&y0, &y1, h0, h1, aad, aad_len);
-	rf_2a4m1_ghash_blocks(&y0, &y1, h0, h1, ct, ct_len);
+	rf_2a4m1_ghash_key_init(&hk, rf_2a4m1_gcmp_rev64(rf_2a4m1_gcmp_be64(h)),
+	               rf_2a4m1_gcmp_rev64(rf_2a4m1_gcmp_be64(h + 8)));
+	rf_2a4m1_ghash_blocks(&y0, &y1, &hk, aad, aad_len);
+	rf_2a4m1_ghash_blocks(&y0, &y1, &hk, ct, ct_len);
 
 	y0 ^= rf_2a4m1_gcmp_rev64((uint64_t)aad_len * 8);
 	y1 ^= rf_2a4m1_gcmp_rev64((uint64_t)ct_len * 8);
-	rf_2a4m1_ghash_mul(&y0, &y1, h0, h1);
+	rf_2a4m1_ghash_mul(&y0, &y1, &hk);
 	rf_2a4m1_gcmp_put_be64(out, rf_2a4m1_gcmp_rev64(y0));
 	rf_2a4m1_gcmp_put_be64(out + 8, rf_2a4m1_gcmp_rev64(y1));
+	rf_2a4m1_crypto_wipe(&hk, sizeof hk);
 }
 
 static void rf_2a4m1_inc32(uint8_t ctr[16])
@@ -3455,14 +3496,23 @@ static void rf_2a4m1_gcm_encrypt_core(const struct rf_2a4m1_gcm_cipher *bc, cons
                              uint8_t *ct, uint8_t tag[16])
 {
 	uint8_t in4[64], out4[64], icb[16], s[16];
+	size_t head = pt_len < 32 ? pt_len : 32;
 
-	memset(in4, 0, sizeof in4);
+	memset(in4, 0, 16);
 	rf_2a4m1_gcm_j0(iv, in4 + 16);
-	rf_2a4m1_gcm_cipher_enc4(bc, in4, out4);            /* out4[0..15]=H, out4[16..31]=E_K(J0) */
+	memcpy(in4 + 32, in4 + 16, 16);
+	rf_2a4m1_inc32(in4 + 32);
+	memcpy(in4 + 48, in4 + 32, 16);
+	rf_2a4m1_inc32(in4 + 48);
+	rf_2a4m1_gcm_cipher_enc4(bc, in4, out4);            /* H, E_K(J0), ks1, ks2 */
 
-	memcpy(icb, in4 + 16, 16);
-	rf_2a4m1_inc32(icb);
-	rf_2a4m1_gcm_gctr(bc, icb, pt, ct, pt_len);         /* C = GCTR(inc32(J0), P) */
+	for (size_t j = 0; j < head; j++)
+		ct[j] = (uint8_t)(pt[j] ^ out4[32 + j]);
+	if (pt_len > 32) {
+		memcpy(icb, in4 + 48, 16);
+		rf_2a4m1_inc32(icb);
+		rf_2a4m1_gcm_gctr(bc, icb, pt + 32, ct + 32, pt_len - 32);
+	}
 
 	rf_2a4m1_gcm_ghash(out4, aad, aad_len, ct, pt_len, s);
 	for (int i = 0; i < 16; i++)
@@ -3479,9 +3529,13 @@ static int rf_2a4m1_gcm_decrypt_core(const struct rf_2a4m1_gcm_cipher *bc, const
 {
 	uint8_t in4[64], out4[64], icb[16], s[16], t[16];
 
-	memset(in4, 0, sizeof in4);
+	memset(in4, 0, 16);
 	rf_2a4m1_gcm_j0(iv, in4 + 16);
-	rf_2a4m1_gcm_cipher_enc4(bc, in4, out4);            /* out4[0..15]=H, out4[16..31]=E_K(J0) */
+	memcpy(in4 + 32, in4 + 16, 16);
+	rf_2a4m1_inc32(in4 + 32);
+	memcpy(in4 + 48, in4 + 32, 16);
+	rf_2a4m1_inc32(in4 + 48);
+	rf_2a4m1_gcm_cipher_enc4(bc, in4, out4);            /* H, E_K(J0), ks1, ks2 */
 
 	rf_2a4m1_gcm_ghash(out4, aad, aad_len, ct, ct_len, s);
 	for (int i = 0; i < 16; i++)
@@ -3489,9 +3543,14 @@ static int rf_2a4m1_gcm_decrypt_core(const struct rf_2a4m1_gcm_cipher *bc, const
 
 	bool ok = rf_2a4m1_crypto_ct_eq(t, tag, 16);
 	if (ok) {                                  /* release plaintext ONLY on a good tag */
-		memcpy(icb, in4 + 16, 16);
-		rf_2a4m1_inc32(icb);
-		rf_2a4m1_gcm_gctr(bc, icb, ct, pt, ct_len);
+		size_t head = ct_len < 32 ? ct_len : 32;
+		for (size_t j = 0; j < head; j++)
+			pt[j] = (uint8_t)(ct[j] ^ out4[32 + j]);
+		if (ct_len > 32) {
+			memcpy(icb, in4 + 48, 16);
+			rf_2a4m1_inc32(icb);
+			rf_2a4m1_gcm_gctr(bc, icb, ct + 32, pt + 32, ct_len - 32);
+		}
 	}
 
 	rf_2a4m1_crypto_wipe(out4, sizeof out4);
@@ -3551,8 +3610,9 @@ void rf_2a4m1_gcm_gmac_vec(const uint8_t *rf_2a4m1_key, size_t key_len, const ui
                   uint8_t tag[16])
 {
 	struct rf_2a4m1_gcm_cipher bc;
+	struct rf_2a4m1_ghash_key hk;
 	uint8_t in4[64], out4[64], buf[16], y[16];
-	uint64_t h0, h1, y0 = 0, y1 = 0;
+	uint64_t y0 = 0, y1 = 0;
 	size_t fill = 0;
 	uint64_t bits = 0;
 
@@ -3560,8 +3620,8 @@ void rf_2a4m1_gcm_gmac_vec(const uint8_t *rf_2a4m1_key, size_t key_len, const ui
 	memset(in4, 0, sizeof in4);
 	rf_2a4m1_gcm_j0(iv, in4 + 16);
 	rf_2a4m1_gcm_cipher_enc4(&bc, in4, out4);           /* out4[0..15]=H, out4[16..31]=E_K(J0) */
-	h0 = rf_2a4m1_gcmp_rev64(rf_2a4m1_gcmp_be64(out4));
-	h1 = rf_2a4m1_gcmp_rev64(rf_2a4m1_gcmp_be64(out4 + 8));
+	rf_2a4m1_ghash_key_init(&hk, rf_2a4m1_gcmp_rev64(rf_2a4m1_gcmp_be64(out4)),
+	               rf_2a4m1_gcmp_rev64(rf_2a4m1_gcmp_be64(out4 + 8)));
 
 	/* GHASH over the pieces as one string; only its end is padded with zeros. */
 	memset(buf, 0, 16);
@@ -3572,7 +3632,7 @@ void rf_2a4m1_gcm_gmac_vec(const uint8_t *rf_2a4m1_key, size_t key_len, const ui
 			if (fill == 16) {
 				y0 ^= rf_2a4m1_gcmp_rev64(rf_2a4m1_gcmp_be64(buf));
 				y1 ^= rf_2a4m1_gcmp_rev64(rf_2a4m1_gcmp_be64(buf + 8));
-				rf_2a4m1_ghash_mul(&y0, &y1, h0, h1);
+				rf_2a4m1_ghash_mul(&y0, &y1, &hk);
 				memset(buf, 0, 16);
 				fill = 0;
 			}
@@ -3581,10 +3641,10 @@ void rf_2a4m1_gcm_gmac_vec(const uint8_t *rf_2a4m1_key, size_t key_len, const ui
 	if (fill) {
 		y0 ^= rf_2a4m1_gcmp_rev64(rf_2a4m1_gcmp_be64(buf));
 		y1 ^= rf_2a4m1_gcmp_rev64(rf_2a4m1_gcmp_be64(buf + 8));
-		rf_2a4m1_ghash_mul(&y0, &y1, h0, h1);
+		rf_2a4m1_ghash_mul(&y0, &y1, &hk);
 	}
 	y0 ^= rf_2a4m1_gcmp_rev64(bits);                    /* [len(AAD)]_64 ‖ [0]_64 */
-	rf_2a4m1_ghash_mul(&y0, &y1, h0, h1);
+	rf_2a4m1_ghash_mul(&y0, &y1, &hk);
 	rf_2a4m1_gcmp_put_be64(y, rf_2a4m1_gcmp_rev64(y0));
 	rf_2a4m1_gcmp_put_be64(y + 8, rf_2a4m1_gcmp_rev64(y1));
 
@@ -3592,6 +3652,7 @@ void rf_2a4m1_gcm_gmac_vec(const uint8_t *rf_2a4m1_key, size_t key_len, const ui
 		tag[i] = (uint8_t)(y[i] ^ out4[16 + i]);
 
 	rf_2a4m1_crypto_wipe(&bc, sizeof bc);
+	rf_2a4m1_crypto_wipe(&hk, sizeof hk);
 	rf_2a4m1_crypto_wipe(buf, sizeof buf);
 	rf_2a4m1_crypto_wipe(out4, sizeof out4);
 	rf_2a4m1_crypto_wipe(y, sizeof y);

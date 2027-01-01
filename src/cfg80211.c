@@ -1168,10 +1168,28 @@ void rf_2a4m1_scan_rx_bss(struct rf_2a4m1_dev *dev, const u8 *frame, u16 len,
 							&merged);
 				if (merged) {
 					rf_2a4m1_usb_set_bssid(dev, dev->ibss.bssid.a);
-					if (dev->ndev)
+					if (dev->ndev && dev->wiphy && chan) {
+						u8 ies[36];
+						size_t ilen = 0;
+						struct cfg80211_bss *bss;
+
+						ies[ilen++] = WLAN_EID_SSID;
+						ies[ilen++] = (u8)min_t(size_t, ssid_len, 32);
+						if (ies[1] > 0) {
+							memcpy(ies + ilen, ssid, ies[1]);
+							ilen += ies[1];
+						}
+						bss = cfg80211_inform_bss(dev->wiphy, chan,
+									  CFG80211_BSS_FTYPE_BEACON,
+									  dev->ibss.bssid.a, 0,
+									  WLAN_CAPABILITY_IBSS, 100,
+									  ies, ilen, -5000, GFP_KERNEL);
+						if (bss)
+							cfg80211_put_bss(dev->wiphy, bss);
 						cfg80211_ibss_joined(dev->ndev,
 								     dev->ibss.bssid.a,
 								     chan, GFP_KERNEL);
+					}
 				}
 			}
 			mutex_unlock(&dev->ibss_lock);
@@ -5093,6 +5111,24 @@ static int rf_2a4m1_cfg_join_ibss(struct wiphy *wiphy, struct net_device *ndev,
 
 	netif_carrier_on(ndev);
 	netif_wake_queue(ndev);
+	{
+		u8 ies[36];
+		size_t ilen = 0;
+		struct cfg80211_bss *bss;
+
+		ies[ilen++] = WLAN_EID_SSID;
+		ies[ilen++] = (u8)min_t(size_t, params->ssid_len, 32);
+		if (ies[1] > 0) {
+			memcpy(ies + ilen, params->ssid, ies[1]);
+			ilen += ies[1];
+		}
+		bss = cfg80211_inform_bss(dev->wiphy, chan, CFG80211_BSS_FTYPE_BEACON,
+					  bssid.a, 0, WLAN_CAPABILITY_IBSS,
+					  params->beacon_interval ? (u16)params->beacon_interval : 100u,
+					  ies, ilen, -5000, GFP_KERNEL);
+		if (bss)
+			cfg80211_put_bss(dev->wiphy, bss);
+	}
 	cfg80211_ibss_joined(ndev, bssid.a, chan, GFP_KERNEL);
 	schedule_delayed_work(&dev->ibss_bcn_work, msecs_to_jiffies(20));
 	return 0;
