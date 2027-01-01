@@ -1557,7 +1557,7 @@ static size_t rf_2a4m1_build_aad_nonce(const uint8_t *hdr, size_t hdr_len, uint6
 	{
 		uint8_t fc1 = (uint8_t)(hdr[1] & 0xc7);
 		if (qos)
-			fc1 &= (uint8_t)~0x80;
+			fc1 &= 0x7fu;
 		aad[o++] = fc1;
 	}
 	memcpy(&aad[o], hdr + 4, 6);  o += 6;                  /* A1 */
@@ -3688,7 +3688,7 @@ static size_t rf_2a4m1_gcmp_build_aad_nonce(const uint8_t *hdr, size_t hdr_len, 
 	{
 		uint8_t fc1 = (uint8_t)(hdr[1] & 0xc7);
 		if (qos)
-			fc1 &= (uint8_t)~0x80;
+			fc1 &= 0x7fu;
 		aad[o++] = fc1;
 	}
 	memcpy(&aad[o], hdr + 4, 6);  o += 6;                  /* A1 */
@@ -4876,7 +4876,7 @@ void rf_2a4m1_hkdf_sha256_extract(const uint8_t *salt, size_t salt_len,
                          const uint8_t *ikm, size_t ikm_len, uint8_t prk[RF_2A4M1_SHA256_DIGEST_LEN])
 {
 	uint8_t rf_2a4m1_zero[RF_2A4M1_SHA256_DIGEST_LEN];
-	if (salt == 0 || salt_len == 0) {
+	if (!salt || salt_len == 0) {
 		memset(rf_2a4m1_zero, 0, sizeof rf_2a4m1_zero);     /* RFC 5869: absent salt = HashLen zeros */
 		salt = rf_2a4m1_zero;
 		salt_len = RF_2A4M1_SHA256_DIGEST_LEN;

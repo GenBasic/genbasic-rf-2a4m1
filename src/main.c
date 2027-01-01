@@ -263,9 +263,11 @@ err_wiphy:
 	rf_2a4m1_usb_quiesce(dev);
 	wiphy_free(dev->wiphy);
 	dev->wiphy = NULL;
+	goto err_free;
 err:
 	/* chip_init leaves the RX URBs and the status poll running */
 	rf_2a4m1_usb_quiesce(dev);
+err_free:
 	usb_set_intfdata(intf, NULL);
 	usb_put_dev(dev->udev);
 	kfree(dev);
@@ -336,6 +338,7 @@ static int rf_2a4m1_resume(struct usb_interface *intf)
 	WRITE_ONCE(dev->suspended, false);
 	ret = rf_2a4m1_usb_rx_ensure(dev);
 	if (ret) {
+		WRITE_ONCE(dev->suspended, true);
 		dev_err(dev->dev, "rf-2a4m1 resume: rx re-arm failed (%d)\n", ret);
 		return ret;
 	}
@@ -413,12 +416,16 @@ static int rf_2a4m1_reset_resume(struct usb_interface *intf)
 		dev->sme.data_key_valid = false;
 		memzero_explicit(dev->hw_tk, sizeof(dev->hw_tk));
 		memzero_explicit(dev->hw_gtk, sizeof(dev->hw_gtk));
+		spin_lock_bh(&dev->tdls_lock);
+		memzero_explicit(dev->tdls_peers, sizeof(dev->tdls_peers));
+		spin_unlock_bh(&dev->tdls_lock);
 	}
 	mutex_unlock(&dev->sme_lock);
 
 	WRITE_ONCE(dev->suspended, false);
 	ret = rf_2a4m1_usb_rx_ensure(dev);
 	if (ret) {
+		WRITE_ONCE(dev->suspended, true);
 		dev_err(dev->dev,
 			"rf-2a4m1 reset_resume: rx re-arm failed (%d)\n", ret);
 		return ret;

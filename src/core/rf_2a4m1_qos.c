@@ -239,7 +239,7 @@ static struct rf_2a4m1_ts_admission *rf_2a4m1_adm_find(struct rf_2a4m1_qos_admis
 	for (int i = 0; i < RF_2A4M1_QOS_ADM_MAX_TS; i++)
 		if (a->ts[i].in_use && a->ts[i].tsid == tsid)
 			return &a->ts[i];
-	return 0;
+	return NULL;
 }
 
 enum rf_2a4m1_qos_admit_result rf_2a4m1_qos_admission_admit(struct rf_2a4m1_qos_admission *a, uint8_t tsid, uint8_t ac,
@@ -262,7 +262,7 @@ enum rf_2a4m1_qos_admit_result rf_2a4m1_qos_admission_admit(struct rf_2a4m1_qos_
 	if ((uint32_t)medium_time > room)
 		return RF_2A4M1_QOS_ADMIT_REFUSED_LIMIT;
 
-	struct rf_2a4m1_ts_admission *slot = 0;
+	struct rf_2a4m1_ts_admission *slot = NULL;
 	for (int i = 0; i < RF_2A4M1_QOS_ADM_MAX_TS; i++) {
 		if (!a->ts[i].in_use) { slot = &a->ts[i]; break; }
 	}
