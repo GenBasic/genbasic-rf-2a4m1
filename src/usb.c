@@ -17,6 +17,7 @@
  */
 #include <linux/module.h>
 #include <linux/usb.h>
+#include <crypto/algapi.h>
 #include <linux/slab.h>
 #include <linux/delay.h>
 #include <linux/ktime.h>
@@ -7431,6 +7432,26 @@ struct rf_2a4m1_rx_cb {
 	u8	has_pn;
 };
 
+static int rf_2a4m1_ap_find(struct rf_2a4m1_dev *dev, const u8 *mac);
+
+/* Access point: a station's frame for another station, or for everybody, goes back on the air.
+ * Returns whether it is for our own stack as well. An EAPOL frame is for us only. */
+static bool rf_2a4m1_ap_forward(struct rf_2a4m1_dev *dev, const struct sk_buff *skb)
+{
+	bool group = is_multicast_ether_addr(skb->data);
+	int idx;
+
+	if (READ_ONCE(dev->ap_isolate) || get_unaligned_be16(skb->data + 12) == ETH_P_PAE)
+		return true;
+	if (!group) {
+		idx = rf_2a4m1_ap_find(dev, skb->data);
+		if (idx < 0 || !dev->ap_sta_auth[idx])
+			return true;
+	}
+	(void)rf_2a4m1_ap_data_tx(dev, skb->data, skb->len, 0);
+	return group;
+}
+
 static void rf_2a4m1_rx_deliver_skb(struct rf_2a4m1_dev *dev,
 				    struct sk_buff *skb)
 {
@@ -7580,7 +7601,6 @@ void rf_2a4m1_ba_hold_flush(struct rf_2a4m1_dev *dev)
 	mutex_unlock(&dev->sme_lock);
 }
 
-static int rf_2a4m1_ap_find(struct rf_2a4m1_dev *dev, const u8 *mac);
 
 static u32 rf_2a4m1_airtime_estimate_us(u8 hal_phy, u8 mcs, u8 bw_mhz,
 					bool short_gi, u16 bytes, bool no_ack)
@@ -7634,6 +7654,7 @@ static bool rf_2a4m1_rx_to_netdev(struct rf_2a4m1_dev *dev,
 	u8 rx_pn_tid = 0;
 	bool rx_has_pn = false;
 	int tdls_idx = -1;
+	int ap_idx = -1;
 
 	if (!ndev || len < sizeof(struct ieee80211_hdr))
 		return false;
@@ -7646,6 +7667,12 @@ static bool rf_2a4m1_rx_to_netdev(struct rf_2a4m1_dev *dev,
 	/* To-DS data is from an associated station. hostapd reads this stamp. */
 	if (dev->ap_up && ieee80211_has_tods(fc))
 		rf_2a4m1_ap_note_rx(dev, hdr->addr2);
+	if (dev->ap_up && ndev->ieee80211_ptr &&
+	    rf_2a4m1_iftype_is_ap(ndev->ieee80211_ptr->iftype)) {
+		ap_idx = rf_2a4m1_ap_find(dev, hdr->addr2);
+		if (ap_idx < 0 || !ieee80211_has_tods(fc) || ieee80211_has_fromds(fc))
+			return true;		/* not one of our stations */
+	}
 
 	/* Station RX BSSID check (S8-6): accept only FromDS infrastructure data
 	 * from our associated AP BSSID (addr2). In IBSS mode accept ToDS=0/FromDS=0
@@ -7659,6 +7686,8 @@ static bool rf_2a4m1_rx_to_netdev(struct rf_2a4m1_dev *dev,
 			return true;
 		if (!ether_addr_equal(hdr->addr1, ndev->dev_addr) &&
 		    !is_multicast_ether_addr(hdr->addr1))
+			return true;
+		if (!rf_2a4m1_mesh_is_peer(dev, hdr->addr2))
 			return true;
 		/* 802.11s multi-hop Mesh Data forwarding (RA == self, DA != self). */
 		if (ether_addr_equal(hdr->addr1, ndev->dev_addr) &&
@@ -8056,6 +8085,10 @@ ap_sw_decrypted:
 			/* CVE-2020-24588: never accept EAPOL inside an A-MSDU. */
 			if (sub_etype == ETH_P_PAE)
 				continue;
+			/* a station sends in its own name only, and once its port is open */
+			if (ap_idx >= 0 && (!dev->ap_sta_auth[ap_idx] ||
+					    !ether_addr_equal(sub_sa.a, hdr->addr2)))
+				continue;
 			sub_plen = msdu_len - 8;
 			sub_skb = netdev_alloc_skb(ndev, ETH_HLEN + sub_plen);
 			if (!sub_skb) {
@@ -8070,9 +8103,13 @@ ap_sw_decrypted:
 			sub_eth[2 * ETH_ALEN + 1] = msdu[7];
 			if (sub_plen)
 				skb_put_data(sub_skb, msdu + 8, sub_plen);
+			any_ok = true;
+			if (ap_idx >= 0 && !rf_2a4m1_ap_forward(dev, sub_skb)) {
+				kfree_skb(sub_skb);
+				continue;
+			}
 			memset(sub_skb->cb, 0, sizeof(struct rf_2a4m1_rx_cb));
 			rf_2a4m1_rx_deliver_skb(dev, sub_skb);
-			any_ok = true;
 		}
 		if (!any_ok)
 			ndev->stats.rx_dropped++;
@@ -8211,6 +8248,12 @@ ap_sw_decrypted:
 		ndev->stats.rx_dropped++;
 		return true;
 	}
+	if (ap_idx >= 0 && ethertype != ETH_P_PAE && !dev->ap_sta_auth[ap_idx]) {
+		ndev->stats.rx_dropped++;
+		if (decbuf_alloc)
+			kfree(decbuf);
+		return true;
+	}
 
 	payload = snap + 8;
 	plen = body_len - 8;
@@ -8235,6 +8278,10 @@ ap_sw_decrypted:
 
 	if (decbuf_alloc)
 		kfree(decbuf);			/* plaintext now owned by the skb */
+	if (ap_idx >= 0 && !rf_2a4m1_ap_forward(dev, skb)) {
+		kfree_skb(skb);
+		return true;
+	}
 
 	{
 		struct rf_2a4m1_rx_cb *cb = (struct rf_2a4m1_rx_cb *)skb->cb;
@@ -10972,7 +11019,6 @@ int rf_2a4m1_usb_install_hw_keys(struct rf_2a4m1_dev *dev)
 			   (u32)bssid[4] | ((u32)bssid[5] << 8));
 	if (sw_gcmp) {
 		rf_2a4m1_reg_write(dev, MT_WCID_ATTR(idx), 0);
-		atomic64_set(&dev->sw_tx_pn, 0);
 	} else {
 		for (i = 0; i < 4; i++)		/* 16-B TK in the low half ... */
 			rf_2a4m1_reg_write(dev, MT_WCID_KEY(idx) + i * 4,
@@ -13490,6 +13536,8 @@ static int rf_2a4m1_ap_slot(struct rf_2a4m1_dev *dev, const u8 *mac, bool create
 		return -ENOSPC;
 	ether_addr_copy(dev->ap_sta_addr[free_i], mac);
 	dev->ap_sta_used[free_i] = true;
+	dev->ap_sta_mfp[free_i] = false;
+	dev->ap_sta_auth[free_i] = false;
 	dev->ap_sta_wme[free_i] = false;
 	dev->ap_sta_ht[free_i] = false;
 	dev->ap_sta_ht_mcs[free_i] = 0;
@@ -13593,6 +13641,37 @@ int rf_2a4m1_ap_add_sta(struct rf_2a4m1_dev *dev, const u8 *mac)
 	return 0;
 }
 
+void rf_2a4m1_ap_sta_mfp(struct rf_2a4m1_dev *dev, const u8 *mac, bool mfp)
+{
+	int idx = rf_2a4m1_ap_find(dev, mac);
+
+	if (idx >= 0)
+		dev->ap_sta_mfp[idx] = mfp;
+}
+
+void rf_2a4m1_ap_sta_auth(struct rf_2a4m1_dev *dev, const u8 *mac, bool authorized)
+{
+	int idx = rf_2a4m1_ap_find(dev, mac);
+
+	if (idx >= 0)
+		dev->ap_sta_auth[idx] = authorized;
+}
+
+/* The next packet number of a GCMP key. Its nonce is only the sender and this number, so data
+ * and management frames, which are sent from different contexts, must not draw the same one. */
+static DEFINE_SPINLOCK(rf_2a4m1_ap_pn_lock);
+
+static u64 rf_2a4m1_ap_next_pn(u64 *pn)
+{
+	unsigned long flags;
+	u64 n;
+
+	spin_lock_irqsave(&rf_2a4m1_ap_pn_lock, flags);
+	n = ++*pn;
+	spin_unlock_irqrestore(&rf_2a4m1_ap_pn_lock, flags);
+	return n;
+}
+
 static void rf_2a4m1_ap_clear_sta_pmf(struct rf_2a4m1_dev *dev, int idx)
 {
 	dev->ap_sta_key[idx] = false;
@@ -13679,6 +13758,7 @@ int rf_2a4m1_ap_pmf_tx_prepare(struct rf_2a4m1_dev *dev, const u8 *buf,
 	int idx;
 	u8 *frame;
 	size_t nout;
+	u64 pn;
 
 	if (out)
 		*out = NULL;
@@ -13751,6 +13831,8 @@ int rf_2a4m1_ap_pmf_tx_prepare(struct rf_2a4m1_dev *dev, const u8 *buf,
 		dev_info(dev->dev, "ap pmf tx ccmp skip sub=%u no-ptk\n", sub);
 		return 0;
 	}
+	if (!dev->ap_sta_mfp[idx])	/* without 802.11w it could not open the frame */
+		return 0;
 	{
 		u8 pc = dev->ap_ptk_cipher[idx];
 		bool is_gcmp = (pc == MT_CIPHER_GCMP || pc == MT_CIPHER_GCMP_256);
@@ -13759,24 +13841,26 @@ int rf_2a4m1_ap_pmf_tx_prepare(struct rf_2a4m1_dev *dev, const u8 *buf,
 		frame = kmalloc(len + overhead, GFP_KERNEL);
 		if (!frame)
 			return -ENOMEM;
+		pn = rf_2a4m1_ap_next_pn(is_gcmp ? &dev->ap_ptk_data_tx_pn[idx]
+						 : &dev->ap_ptk_tx_pn[idx]);
 		if (pc == MT_CIPHER_GCMP_256)
 			nout = rf_2a4m1_gcmp256_encrypt_mpdu(
 				frame, len + overhead, buf, 24, buf + 24,
 				len - 24, dev->ap_ptk[idx],
 				dev->ap_ptk_id[idx] & 3,
-				++dev->ap_ptk_tx_pn[idx]);
+				pn);
 		else if (pc == MT_CIPHER_GCMP)
 			nout = rf_2a4m1_gcmp_encrypt_mpdu(
 				frame, len + overhead, buf, 24, buf + 24,
 				len - 24, dev->ap_ptk[idx],
 				dev->ap_ptk_id[idx] & 3,
-				++dev->ap_ptk_tx_pn[idx]);
+				pn);
 		else
 			nout = rf_2a4m1_ccmp_encrypt(
 				frame, len + overhead, buf, 24, buf + 24,
 				len - 24, dev->ap_ptk[idx],
 				dev->ap_ptk_id[idx] & 3,
-				++dev->ap_ptk_tx_pn[idx]);
+				pn);
 	}
 	if (!nout) {
 		kfree(frame);
@@ -13785,7 +13869,7 @@ int rf_2a4m1_ap_pmf_tx_prepare(struct rf_2a4m1_dev *dev, const u8 *buf,
 	}
 	dev_info(dev->dev,
 		 "ap pmf tx ccmp sub=%u plain=%zu crypt=%zu pn=%llu fc=%02x%02x ccmp0=%02x\n",
-		 sub, len, nout, dev->ap_ptk_tx_pn[idx], frame[0], frame[1],
+		 sub, len, nout, pn, frame[0], frame[1],
 		 frame[24]);
 	/* Arm the TX-status correlation for THIS frame: a unicast robust action
 	 * is the one AP mgmt class that both waits for an ACK (pktid
@@ -13793,7 +13877,7 @@ int rf_2a4m1_ap_pmf_tx_prepare(struct rf_2a4m1_dev *dev, const u8 *buf,
 	 * Cleared by rf_2a4m1_drain_tx_status() when the report pops. */
 	dev->ap_pmf_pending = true;
 	dev->ap_pmf_sub = sub;
-	dev->ap_pmf_pn = dev->ap_ptk_tx_pn[idx];
+	dev->ap_pmf_pn = pn;
 	dev->ap_pmf_wcid = 0xff;
 	dev->ap_pmf_reports = 0;
 	*out = frame;
@@ -13823,9 +13907,20 @@ int rf_2a4m1_ap_pmf_rx_open(struct rf_2a4m1_dev *dev, const u8 *frame, u16 len,
 		*out = NULL;
 	if (!dev || !frame || !out || !out_len || len < 24)
 		return -EINVAL;
-	if (!(frame[1] & 0x40))
-		return 0;
 	sub = (frame[0] >> 4) & 0xf;
+	if (!(frame[1] & 0x40)) {
+		int idx = rf_2a4m1_ap_find(dev, frame + 10);
+
+		/* Anybody can send a Deauth in our station's name. hostapd leaves it to the
+		 * driver to refuse one that should have been protected. */
+		if (idx >= 0 && dev->ap_sta_mfp[idx] && dev->ap_sta_key[idx] &&
+		    rf_2a4m1_ap_robust_mgmt(frame, len)) {
+			dev_info_ratelimited(dev->dev, "ap pmf rx drop sub=%u unprotected\n",
+					     sub);
+			return -1;
+		}
+		return 0;
+	}
 	mcast = is_multicast_ether_addr(frame + 4);
 	if (!mcast) {
 		int idx = rf_2a4m1_ap_find(dev, frame + 10);
@@ -14371,8 +14466,8 @@ static int rf_2a4m1_ap_data_tx_send(struct rf_2a4m1_dev *dev, const u8 *eth,
 			const u8 *gkey = mcast ? dev->ap_gtk : dev->ap_ptk[idx];
 			u8 gkid = mcast ? (dev->ap_gtk_id & 3) :
 				  (dev->ap_ptk_id[idx] & 3);
-			u64 gpn = mcast ? ++dev->ap_gtk_tx_pn :
-				  ++dev->ap_ptk_data_tx_pn[idx];
+			u64 gpn = rf_2a4m1_ap_next_pn(mcast ? &dev->ap_gtk_tx_pn :
+						      &dev->ap_ptk_data_tx_pn[idx]);
 			size_t cap = o + 24;
 			u8 *enc;
 			size_t elen;
@@ -14835,6 +14930,19 @@ static int rf_2a4m1_ap_set_key(struct rf_2a4m1_dev *dev,
 
 		if (k->key_len < need_len)
 			return -EINVAL;
+		/* The same key again must not restart its packet numbers: that repeats nonces. */
+		if (k->type == 1) {
+			idx = rf_2a4m1_ap_find(dev, k->peer.a);
+			if (idx >= 0 && dev->ap_sta_key[idx] &&
+			    dev->ap_ptk_cipher[idx] == k->cipher &&
+			    dev->ap_ptk_id[idx] == k->key_id &&
+			    !crypto_memneq(dev->ap_ptk[idx], k->material, need_len))
+				return 0;
+		} else if (dev->ap_gtk_valid && dev->ap_gtk_cipher == k->cipher &&
+			   dev->ap_gtk_id == k->key_id &&
+			   !crypto_memneq(dev->ap_gtk, k->material, need_len)) {
+			return 0;
+		}
 		if (k->type == 1) {
 			idx = rf_2a4m1_ap_slot(dev, k->peer.a, true);
 			if (idx < 0)
@@ -14877,6 +14985,8 @@ static int rf_2a4m1_ap_set_key(struct rf_2a4m1_dev *dev,
 			memzero_explicit(dev->ap_gtk, sizeof(dev->ap_gtk));
 			memcpy(dev->ap_gtk, k->material, need_len);
 		} else {
+			memzero_explicit(dev->ap_gtk, sizeof(dev->ap_gtk));
+			memcpy(dev->ap_gtk, k->material, need_len);
 			rf_2a4m1_ap_write_gtk(dev, k->key_id, k->material);
 			rf_2a4m1_ap_write_addr(dev, RF_2A4M1_AP_GROUP_WCID,
 					       dev->macaddr.a);
@@ -15446,6 +15556,7 @@ int rf_2a4m1_ap_stop(struct rf_2a4m1_dev *dev)
 	rf_2a4m1_ap_del_sta(dev, NULL);
 	dev->ap_gtk_valid = false;
 	rf_2a4m1_ap_clear_pmf(dev);
+	WRITE_ONCE(dev->ap_isolate, false);
 	rf_2a4m1_ap_lmac_init_defaults(&dev->ap_lmac);
 	if (dev->hal.ops && dev->hal.ops->set_lower_mac)
 		dev->hal.ops->set_lower_mac(&dev->hal, &dev->ap_lmac);

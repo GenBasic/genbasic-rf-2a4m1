@@ -4990,8 +4990,8 @@ static void rf_2a4m1_real_data_crypt(uint8_t *buf, size_t len, const uint8_t *tk
 	uint8_t ctr4[64], ks4[64], dk[16];
 	/* DOMAIN SEPARATION -- do not remove. The Temporal Key ALSO keys the PMF management path's
 	 * CCMP (connect.c protected-Action and protected-Deauth), whose confidentiality layer is
-	 * likewise AES-CTR under the SAME tk with its own counter (mgmt_tx_pn) that starts at 0 and
-	 * is never reset alongside data_tx_pn. Two independent CTR streams under one key collide the
+	 * likewise AES-CTR under the SAME tk. Both number their frames from data_tx_pn, but the two
+	 * counter blocks are laid out differently. Two CTR streams under one key collide the
 	 * instant their counter blocks do, and the only thing separating them was that CCM's first
 	 * octet is 0x01 while ours is A2[0] -- which would have to be a group address to equal 0x01.
 	 * That is an accident of MAC addressing, not an invariant, and it would break under a

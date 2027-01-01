@@ -2526,7 +2526,8 @@ struct rf_2a4m1_sme {
 	struct rf_2a4m1_sme_wnm  *wnm;
 	 
 	uint64_t         data_tx_pn;          
-	uint64_t         mgmt_tx_pn;          
+	uint64_t       (*tx_pn_fn)(void *ctx);  
+	void            *tx_pn_ctx;
 	struct rf_2a4m1_pn_replay data_rx_replay;      
 	uint8_t          installed_tk[RF_2A4M1_SME_TK256_LEN];  
 	bool             data_key_valid;      
@@ -3326,6 +3327,7 @@ void rf_2a4m1_sme_set_ric_request(struct rf_2a4m1_sme *s, const struct rf_2a4m1_
 void rf_2a4m1_sme_set_ssid(struct rf_2a4m1_sme *s, const uint8_t *ssid, uint8_t len);
 void rf_2a4m1_sme_set_time_ms(struct rf_2a4m1_sme *s, uint64_t now_ms);
 void rf_2a4m1_sme_set_transition_disable(struct rf_2a4m1_sme *s, uint8_t bitmap);
+void rf_2a4m1_sme_set_tx_pn(struct rf_2a4m1_sme *s, uint64_t (*fn)(void *ctx), void *ctx);
 void rf_2a4m1_sme_sta_on_g1(struct rf_2a4m1_sme *s, const uint8_t *pdu, size_t pdu_len,
                    uint16_t rx_ki, uint64_t rx_replay,
                    const uint8_t *rx_kd, uint16_t rx_kdl);

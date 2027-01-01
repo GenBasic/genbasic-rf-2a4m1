@@ -589,9 +589,13 @@ int rf_2a4m1_wds_encap_eth(const uint8_t *eth, size_t eth_len,
 	if (!eth || !ra || !ta || !out || eth_len < RF_2A4M1_WDS_ETH_HDR_LEN)
 		return -1;
 	payload_len = eth_len - RF_2A4M1_WDS_ETH_HDR_LEN;
-	total = (use_qos ? RF_2A4M1_WDS_QOS_HDR_LEN : RF_2A4M1_WDS_HDR_LEN) + RF_2A4M1_WDS_LLC_SNAP_LEN + payload_len;
-	if (cap < total)
-		return -1;
+	{
+		size_t overhead = (use_qos ? RF_2A4M1_WDS_QOS_HDR_LEN : RF_2A4M1_WDS_HDR_LEN) + RF_2A4M1_WDS_LLC_SNAP_LEN;
+
+		if (payload_len > cap || cap - payload_len < overhead)
+			return -1;
+		total = overhead + payload_len;
+	}
 
 	rf_2a4m1_zero_mem(&h, sizeof(h));
 	h.fc = RF_2A4M1_WDS_FC_TYPE_DATA | RF_2A4M1_WDS_FC_TODS | RF_2A4M1_WDS_FC_FROMDS;

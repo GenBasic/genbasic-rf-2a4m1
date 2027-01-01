@@ -874,6 +874,19 @@ rf_2a4m1_s8021x_status rf_2a4m1_multivif_del(struct rf_2a4m1_multivif_sched *s, 
 	if (!s->vifs[vif_id].in_use)
 		return RF_2A4M1_S8021X_ERR_NOTFOUND;
 	rf_2a4m1_zero_mem(&s->vifs[vif_id], sizeof(s->vifs[vif_id]));
+	if (s->cur_channel != 0u && rf_2a4m1_mask_for_channel(s, s->cur_channel) == 0u) {
+		s->cur_channel = 0u;
+		s->cur_bw_mhz = 0u;
+		s->cur_vif_idx = 0u;
+		for (uint8_t i = 0; i < RF_2A4M1_MULTIVIF_MAX_VIFS; i++) {
+			if (s->vifs[i].in_use && s->vifs[i].active) {
+				s->cur_channel = s->vifs[i].channel;
+				s->cur_bw_mhz = s->vifs[i].bw_mhz;
+				s->cur_vif_idx = i;
+				break;
+			}
+		}
+	}
 	return RF_2A4M1_S8021X_OK;
 }
 
@@ -886,6 +899,12 @@ rf_2a4m1_s8021x_status rf_2a4m1_multivif_set_channel(struct rf_2a4m1_multivif_sc
 		return RF_2A4M1_S8021X_ERR_NOTFOUND;
 	s->vifs[vif_id].channel = channel;
 	s->vifs[vif_id].bw_mhz = bw_mhz ? bw_mhz : 20u;
+	if (s->vifs[vif_id].active &&
+	    (s->cur_channel == 0u || rf_2a4m1_mask_for_channel(s, s->cur_channel) == 0u)) {
+		s->cur_channel = channel;
+		s->cur_bw_mhz = s->vifs[vif_id].bw_mhz;
+		s->cur_vif_idx = vif_id;
+	}
 	return RF_2A4M1_S8021X_OK;
 }
 

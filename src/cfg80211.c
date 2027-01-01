@@ -2061,6 +2061,7 @@ static int rf_2a4m1_cfg_connect(struct wiphy *wiphy, struct net_device *ndev,
 	}
 	rf_2a4m1_sme_set_peer(&dev->sme, &peer);
 	rf_2a4m1_sme_set_action_rx(&dev->sme, rf_2a4m1_sme_action_rx_cb, dev);
+	rf_2a4m1_sme_set_tx_pn(&dev->sme, rf_2a4m1_sme_tx_pn_cb, dev);
 	rf_2a4m1_cqm_reset_link(&dev->cqm);
 	if (conn->ie && conn->ie_len >= 2) {
 		u8 aies[sizeof(dev->sme.assoc_ies)];
@@ -2335,7 +2336,10 @@ static int rf_2a4m1_cfg_add_key(struct wiphy *wiphy, rf_2a4m1_cfg_dev *cdev,
 			if (!dev->tdls_peers[ti].used && free_i < 0)
 				free_i = ti;
 		}
-		if (free_i >= 0) {
+		/* The same key again keeps its packet numbers: restarting them repeats nonces. */
+		if (free_i >= 0 &&
+		    !(dev->tdls_peers[free_i].used && dev->tdls_peers[free_i].tpk_valid &&
+		      !crypto_memneq(dev->tdls_peers[free_i].tpk, params->key, 16))) {
 			dev->tdls_peers[free_i].used = true;
 			ether_addr_copy(dev->tdls_peers[free_i].mac, mac_addr);
 			memcpy(dev->tdls_peers[free_i].tpk, params->key, 16);
@@ -3313,6 +3317,19 @@ rf_2a4m1_sta_ht_capa(const struct station_parameters *params)
 #endif
 }
 
+/* hostapd's ap_isolate: stations may not reach each other through us. */
+static int rf_2a4m1_cfg_change_bss(struct wiphy *wiphy, struct net_device *ndev,
+				   struct bss_parameters *params)
+{
+	struct rf_2a4m1_dev *dev = rf_2a4m1_from_ndev(ndev);
+
+	(void)wiphy;
+	if (!dev || params->ap_isolate < 0)	/* the only parameter we have a use for */
+		return -EOPNOTSUPP;
+	WRITE_ONCE(dev->ap_isolate, params->ap_isolate != 0);
+	return 0;
+}
+
 static int rf_2a4m1_cfg_add_station(struct wiphy *wiphy,
 				    rf_2a4m1_cfg_dev *cdev, const u8 *mac,
 				    struct station_parameters *params)
@@ -3330,6 +3347,13 @@ static int rf_2a4m1_cfg_add_station(struct wiphy *wiphy,
 	 * power save cannot work at all. */
 	if (params && params->aid)
 		rf_2a4m1_ap_sta_aid(dev, mac, params->aid);
+	if (params && (params->sta_flags_mask & BIT(NL80211_STA_FLAG_AUTHORIZED)))
+		rf_2a4m1_ap_sta_auth(dev, mac,
+				     !!(params->sta_flags_set &
+					BIT(NL80211_STA_FLAG_AUTHORIZED)));
+	if (params && (params->sta_flags_mask & BIT(NL80211_STA_FLAG_MFP)))
+		rf_2a4m1_ap_sta_mfp(dev, mac,
+				    !!(params->sta_flags_set & BIT(NL80211_STA_FLAG_MFP)));
 	if (params && params->airtime_weight)
 		rf_2a4m1_ap_sta_airtime_weight(dev, mac, params->airtime_weight);
 	if (params)
@@ -3373,6 +3397,13 @@ static int rf_2a4m1_cfg_change_station(struct wiphy *wiphy,
 		return ret;
 	if (params && params->aid)
 		rf_2a4m1_ap_sta_aid(dev, mac, params->aid);
+	if (params && (params->sta_flags_mask & BIT(NL80211_STA_FLAG_AUTHORIZED)))
+		rf_2a4m1_ap_sta_auth(dev, mac,
+				     !!(params->sta_flags_set &
+					BIT(NL80211_STA_FLAG_AUTHORIZED)));
+	if (params && (params->sta_flags_mask & BIT(NL80211_STA_FLAG_MFP)))
+		rf_2a4m1_ap_sta_mfp(dev, mac,
+				    !!(params->sta_flags_set & BIT(NL80211_STA_FLAG_MFP)));
 	if (params && params->airtime_weight)
 		rf_2a4m1_ap_sta_airtime_weight(dev, mac, params->airtime_weight);
 	if (params)
@@ -3792,6 +3823,14 @@ static void rf_2a4m1_cfg_mgmt_frame_register(struct wiphy *wiphy,
 					  BIT((frame_type & IEEE80211_FCTL_STYPE) >> 4));
 }
 #endif
+
+/* The SME's protected management frames draw from the counter the GCMP data path uses. */
+u64 rf_2a4m1_sme_tx_pn_cb(void *ctx)
+{
+	struct rf_2a4m1_dev *dev = ctx;
+
+	return (u64)atomic64_inc_return(&dev->sw_tx_pn);
+}
 
 void rf_2a4m1_sme_action_rx_cb(void *ctx, const u8 *hdr, const u8 *body,
 			       size_t len)
@@ -5405,6 +5444,22 @@ static void rf_2a4m1_mesh_rx_hwmp(struct rf_2a4m1_dev *dev, const u8 *sa,
 	}
 }
 
+/* Routes and data are taken only from a neighbour the peering is complete with. */
+bool rf_2a4m1_mesh_is_peer(struct rf_2a4m1_dev *dev, const u8 *mac)
+{
+	bool yes = false;
+	int i;
+
+	mutex_lock(&dev->mesh_lock);
+	for (i = 0; i < RF_2A4M1_MESH_MAX_PEERS; i++)
+		if (dev->mesh_peer_used[i] &&
+		    dev->mesh_peers[i].state == RF_2A4M1_MESH_MPM_ESTAB &&
+		    ether_addr_equal(dev->mesh_peers[i].peer.a, mac))
+			yes = true;
+	mutex_unlock(&dev->mesh_lock);
+	return yes;
+}
+
 void rf_2a4m1_mesh_preq_work(struct work_struct *work)
 {
 	struct rf_2a4m1_dev *dev = container_of(work, struct rf_2a4m1_dev,
@@ -5462,7 +5517,7 @@ void rf_2a4m1_mesh_rx_action(struct rf_2a4m1_dev *dev, const u8 *frame,
 	if (frame[24] == 13u && frame[25] == 1u) {
 		if (!ether_addr_equal(da, self) && !is_multicast_ether_addr(da))
 			return;
-		if (READ_ONCE(dev->mesh_joined) && len > 26)
+		if (READ_ONCE(dev->mesh_joined) && len > 26 && rf_2a4m1_mesh_is_peer(dev, sa))
 			rf_2a4m1_mesh_rx_hwmp(dev, sa, frame + 26, len - 26);
 		return;
 	}
@@ -6010,6 +6065,7 @@ static const struct cfg80211_ops rf_2a4m1_cfg80211_ops = {
 	.add_station		= rf_2a4m1_cfg_add_station,
 	.del_station		= rf_2a4m1_cfg_del_station,
 	.change_station		= rf_2a4m1_cfg_change_station,
+	.change_bss		= rf_2a4m1_cfg_change_bss,
 	.mgmt_tx		= rf_2a4m1_cfg_mgmt_tx,
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 3, 0)
 	.probe_peer		= rf_2a4m1_cfg_probe_peer,

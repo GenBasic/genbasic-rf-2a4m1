@@ -613,9 +613,12 @@ struct rf_2a4m1_dev {
 	u8			ap_ptk[RF_2A4M1_AP_STA_MAX][32];
 	u8			ap_ptk_cipher[RF_2A4M1_AP_STA_MAX];
 	u8			ap_ptk_id[RF_2A4M1_AP_STA_MAX];
-	u64			ap_ptk_tx_pn[RF_2A4M1_AP_STA_MAX];
+	bool			ap_sta_mfp[RF_2A4M1_AP_STA_MAX];	/* negotiated 802.11w */
+	bool			ap_sta_auth[RF_2A4M1_AP_STA_MAX];	/* hostapd opened its port */
+	bool			ap_isolate;	/* stations may not reach each other */
+	u64			ap_ptk_tx_pn[RF_2A4M1_AP_STA_MAX];	/* management, CCMP */
 	u64			ap_ptk_rx_pn[RF_2A4M1_AP_STA_MAX];
-	u64			ap_ptk_data_tx_pn[RF_2A4M1_AP_STA_MAX];
+	u64			ap_ptk_data_tx_pn[RF_2A4M1_AP_STA_MAX];	/* everything sent, GCMP */
 	u64			ap_ptk_data_rx_pn[RF_2A4M1_AP_STA_MAX];
 	/* IGTK slots 4 and 5 (BIP-CMAC-128/256, BIP-GMAC-128/256; software offload). */
 	u8			ap_igtk[2][32];
@@ -1282,6 +1285,9 @@ void rf_2a4m1_stabip_unbind(void);
  * a session is the event worth reading, and the worker is long gone by then. Counters only. */
 void rf_2a4m1_sta_bip_note(struct rf_2a4m1_dev *dev);
 int rf_2a4m1_ap_add_sta(struct rf_2a4m1_dev *dev, const u8 *mac);
+void rf_2a4m1_ap_sta_mfp(struct rf_2a4m1_dev *dev, const u8 *mac, bool mfp);
+void rf_2a4m1_ap_sta_auth(struct rf_2a4m1_dev *dev, const u8 *mac, bool authorized);
+bool rf_2a4m1_mesh_is_peer(struct rf_2a4m1_dev *dev, const u8 *mac);
 /* Record the AID hostapd assigned this station (cfg80211 sta_add's params->aid).
  * It is the ONLY thing that ties our slot to the bit the TIM must set, and it is
  * not derivable from anything the driver already knew. */
@@ -1331,6 +1337,7 @@ int rf_2a4m1_usb_ibss_data_tx(struct rf_2a4m1_dev *dev, const u8 *eth,
 			      unsigned int eth_len);
 void rf_2a4m1_sta_rx_mgmt(struct rf_2a4m1_dev *dev, const u8 *frame, u16 len,
 			  int rssi_dbm);
+u64 rf_2a4m1_sme_tx_pn_cb(void *ctx);
 void rf_2a4m1_sme_action_rx_cb(void *ctx, const u8 *hdr, const u8 *body,
 			       size_t len);
 /* AP management TX through op_tx. no_ack is multicast or dont_wait_for_ack. */

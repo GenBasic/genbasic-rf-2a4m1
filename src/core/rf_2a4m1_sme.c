@@ -146,9 +146,9 @@ static size_t rf_2a4m1_ft_ds_target_process(struct rf_2a4m1_sme *t, const rf_2a4
                                    uint8_t *resp_out, size_t resp_cap);
 static size_t rf_2a4m1_rsn_kde_build(uint8_t *out, size_t cap, const uint8_t *rsne, size_t rsne_len);
 static size_t rf_2a4m1_sme_ap_append_rsnxe(struct rf_2a4m1_sme *s, uint8_t *f, size_t cap, size_t n);
-static size_t rf_2a4m1_sme_mgmt_aead_encrypt(const struct rf_2a4m1_sme *s, uint8_t *out, size_t out_cap,
+static size_t rf_2a4m1_sme_mgmt_aead_encrypt(struct rf_2a4m1_sme *s, uint8_t *out, size_t out_cap,
                                     const uint8_t *hdr, size_t hdr_len,
-                                    const uint8_t *body, size_t body_len, uint64_t pn);
+                                    const uint8_t *body, size_t body_len);
 static size_t rf_2a4m1_sme_sae_confirm_build(struct rf_2a4m1_sme *s, uint16_t sc, uint8_t *f, size_t cap);
 static uint16_t rf_2a4m1_eapol_ki_m2(const struct rf_2a4m1_sme *s);
 static uint16_t rf_2a4m1_eapol_ki_m4(const struct rf_2a4m1_sme *s);
@@ -275,7 +275,7 @@ void rf_2a4m1_sme_install_data_key(struct rf_2a4m1_sme *s)
 	 * The exception is a rekey with the current AP while a roam is in flight. */
 	rf_2a4m1_sme_ft_on_install_tk(s, tk, tkl);
 	rf_2a4m1_pn_replay_reset(&s->data_rx_replay);
-	s->data_tx_pn = 0;
+	/* data_tx_pn goes on counting: a frame may already have gone out under the new key. */
 	s->mgmt_rx_pn_valid = false;             /* a new TK starts a new PN space */
 	rf_2a4m1_crypto_wipe(s->installed_tk, sizeof s->installed_tk);
 	memcpy(s->installed_tk, tk, tkl);
@@ -605,11 +605,13 @@ static void rf_2a4m1_tx_assoc_resp(struct rf_2a4m1_sme *s)
 		rf_2a4m1_tx_mgmt(s, RF_2A4M1_F_ASSOC_RESP);
 }
 
-static size_t rf_2a4m1_sme_mgmt_aead_encrypt(const struct rf_2a4m1_sme *s, uint8_t *out, size_t out_cap,
+static size_t rf_2a4m1_sme_mgmt_aead_encrypt(struct rf_2a4m1_sme *s, uint8_t *out, size_t out_cap,
                                     const uint8_t *hdr, size_t hdr_len,
-                                    const uint8_t *body, size_t body_len, uint64_t pn)
+                                    const uint8_t *body, size_t body_len)
 {
 	const uint8_t *tk = &s->ptk[RF_2A4M1_SME_TK_OFF];
+	uint64_t pn = s->tx_pn_fn ? s->tx_pn_fn(s->tx_pn_ctx) : ++s->data_tx_pn;
+
 	switch (rf_2a4m1_sme_pairwise_cipher(s)) {
 	case RF_2A4M1_PMF_CIPHER_CCMP256:
 		return rf_2a4m1_ccmp256_encrypt(out, out_cap, hdr, hdr_len, body, body_len, tk, 0, pn);
@@ -678,6 +680,12 @@ void rf_2a4m1_sme_set_action_rx(struct rf_2a4m1_sme *s, sme_action_rx_fn fn, voi
 	s->action_rx_ctx = ctx;
 }
 
+void rf_2a4m1_sme_set_tx_pn(struct rf_2a4m1_sme *s, uint64_t (*fn)(void *ctx), void *ctx)
+{
+	s->tx_pn_fn = fn;
+	s->tx_pn_ctx = ctx;
+}
+
 rf_2a4m1_s8021x_status rf_2a4m1_sme_tx_action_body(struct rf_2a4m1_sme *s, const uint8_t *body, size_t len)
 {
 	if (s->role != RF_2A4M1_SME_ROLE_STA || s->state != RF_2A4M1_SME_CONNECTED)
@@ -710,8 +718,7 @@ void rf_2a4m1_sme_tx_action_dot11(struct rf_2a4m1_sme *s, const uint8_t *body, s
 	hdr[22] = (uint8_t)(sc & 0xff);
 	hdr[23] = (uint8_t)((sc >> 8) & 0xff);
 	if (s->mfp_active && s->ptk_installed) {
-		size_t n = rf_2a4m1_sme_mgmt_aead_encrypt(s, out, sizeof out, hdr, 24, body, body_len,
-		                                 ++s->mgmt_tx_pn);
+		size_t n = rf_2a4m1_sme_mgmt_aead_encrypt(s, out, sizeof out, hdr, 24, body, body_len);
 		if (!n)
 			return;
 		rf_2a4m1_sme_tx_raw(s, out, n);
