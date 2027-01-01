@@ -88,6 +88,13 @@
 #define rf_2a4m1_ap_update_beacon(u)	(u)
 #endif
 
+/* cfg80211 registers an interface that cfg80211 itself asked for since 5.12. Before that the
+ * .add_virtual_intf / .del_virtual_intf ops do it with the plain calls, under the same RTNL. */
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 12, 0)
+#define cfg80211_register_netdevice(ndev)	register_netdevice(ndev)
+#define cfg80211_unregister_netdevice(ndev)	unregister_netdevice(ndev)
+#endif
+
 /* A /proc file with only a read function: struct proc_ops is new in 5.6. */
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 6, 0)
 #define RF_2A4M1_PROC_READ(name, fn) \
