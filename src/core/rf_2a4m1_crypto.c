@@ -1006,7 +1006,7 @@ static const uint8_t RF_2A4M1_KW_IV[8] = { 0xA6,0xA6,0xA6,0xA6,0xA6,0xA6,0xA6,0x
 size_t rf_2a4m1_aes_key_wrap(const uint8_t kek[RF_2A4M1_AES128_KEY_LEN],
                     const uint8_t *in, size_t in_len, uint8_t *out, size_t out_cap)
 {
-	if (in_len < 16 || (in_len % 8) != 0)
+	if (!kek || !in || !out || in_len < 16 || (in_len % 8) != 0)
 		return 0;
 	if (out_cap < in_len + 8)
 		return 0;
@@ -1032,6 +1032,7 @@ size_t rf_2a4m1_aes_key_wrap(const uint8_t kek[RF_2A4M1_AES128_KEY_LEN],
 	}
 	memcpy(out, a, 8);
 	rf_2a4m1_crypto_wipe(&c, sizeof c);
+	rf_2a4m1_crypto_wipe(a, sizeof a);
 	rf_2a4m1_crypto_wipe(blk, sizeof blk);
 	rf_2a4m1_crypto_wipe(enc, sizeof enc);
 	return in_len + 8;
@@ -1040,7 +1041,7 @@ size_t rf_2a4m1_aes_key_wrap(const uint8_t kek[RF_2A4M1_AES128_KEY_LEN],
 size_t rf_2a4m1_aes_key_unwrap(const uint8_t kek[RF_2A4M1_AES128_KEY_LEN],
                       const uint8_t *in, size_t in_len, uint8_t *out, size_t out_cap)
 {
-	if (in_len < 24 || (in_len % 8) != 0)
+	if (!kek || !in || !out || in_len < 24 || (in_len % 8) != 0)
 		return 0;
 	size_t nblk = in_len / 8 - 1;
 	if (out_cap < nblk * 8)
@@ -1069,9 +1070,11 @@ size_t rf_2a4m1_aes_key_unwrap(const uint8_t kek[RF_2A4M1_AES128_KEY_LEN],
 	rf_2a4m1_crypto_wipe(blk, sizeof blk);
 	rf_2a4m1_crypto_wipe(dec, sizeof dec);          /* the last block is key material */
 	if (!rf_2a4m1_crypto_ct_eq(a, RF_2A4M1_KW_IV, 8)) {
+		rf_2a4m1_crypto_wipe(a, sizeof a);
 		rf_2a4m1_crypto_wipe(out, nblk * 8);
 		return 0;                          /* integrity check failed */
 	}
+	rf_2a4m1_crypto_wipe(a, sizeof a);
 	return nblk * 8;
 }
 

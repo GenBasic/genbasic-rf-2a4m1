@@ -11,11 +11,16 @@
 
 #include "rf_2a4m1_core.h"
 
+/* file-scope constants + helper types */
+#define RF_2A4M1_RX_SEG_MIN  (MT_DMA_HDRS + MT7601U_RXWI_SIZE + MT_DMA_FCE_LEN)
+
 /* file-local forward declarations */
+static bool rf_2a4m1_rx_seg_valid(uint16_t counted, uint16_t received);
 static inline uint32_t rf_2a4m1_round_up4(uint32_t x);
 static uint16_t rf_2a4m1_mt7601u_hdr_len(const uint8_t *d);
 static uint16_t rf_2a4m1_mt7601u_phy_type(uint8_t phy_mode);
 static uint16_t rf_2a4m1_mt7601u_rate_word(const struct rf_2a4m1_tx_params *tp);
+static uint8_t rf_2a4m1_txs_retries(uint8_t cookie, uint8_t last_mcs, bool *probe);
 static void rf_2a4m1_mt7601u_slide2(uint8_t *d, uint16_t hl);
 
 static uint16_t rf_2a4m1_mt7601u_phy_type(uint8_t phy_mode)
@@ -51,8 +56,7 @@ int rf_2a4m1_mt7601u_build_txwi(uint8_t out[MT7601U_TXWI_SIZE],
 	memset(out, 0, MT7601U_TXWI_SIZE);
 
 	/* flags @0: AMPDU bit iff the core marks this MPDU an A-MPDU subframe (else 0). When set,
-	 * mirror the driver's mt7601u_push_txwi() A-MPDU path (tx.c): also carry the MPDU_DENSITY
-	 * (mac.h MT_TXWI_FLAGS_MPDU_DENSITY = GENMASK(7,5)) so the chip's hardware aggregation logic
+	 * also carry the MPDU density (bits 7:5) so the chip's hardware aggregation logic
 	 * honours the min MPDU start-spacing the peer's HT cap negotiated. */
 	uint16_t flags = 0;
 	if (tp->ampdu) {
@@ -66,8 +70,8 @@ int rf_2a4m1_mt7601u_build_txwi(uint8_t out[MT7601U_TXWI_SIZE],
 
 	/* ack_ctl @4: request ACK unless No-Ack / broadcast; NSEQ asks the HW to assign the
 	 * 802.11 sequence number (seqno offload). For an A-MPDU subframe, also program the Block-Ack
-	 * window (mac.h MT_TXWI_ACK_CTL_BA_WINDOW = GENMASK(7,2)) — the chip's agg engine packs up to
-	 * ba_size consecutive same-WCID/same-TID MPDUs into one PPDU (tx.c mt7601u_push_txwi). */
+	 * window (bits 7:2) — the chip's agg engine packs up to
+	 * ba_size consecutive same-WCID/same-TID MPDUs into one PPDU. */
 	out[MT_TXWI_OFF_ACK_CTL] = (uint8_t)((tp->no_ack ? 0 : MT_TXWI_ACK_CTL_REQ) |
 	                                     (tp->hw_seqno ? MT_TXWI_ACK_CTL_NSEQ : 0) |
 	                                     (tp->ampdu ? ((tp->ba_size & 0x3f) << 2) : 0));
@@ -77,7 +81,7 @@ int rf_2a4m1_mt7601u_build_txwi(uint8_t out[MT7601U_TXWI_SIZE],
 
 	/* len_ctl @6: the MPDU byte count (12-bit) + the PKTID nibble (15:12) — the TX-status
 	 * correlation cookie the MAC echoes back in the MT_TX_STAT_FIFO PID field (0 => the chip
-	 * disables status reporting for this frame, mirroring mt7601u_tx_pktid_enc). */
+	 * disables status reporting for this frame). */
 	rf_2a4m1_put_le16(out + MT_TXWI_OFF_LEN,
 	         (uint16_t)((m->len & MT_TXWI_LEN_BYTE_MASK) |
 	                    ((uint16_t)(tp->pktid << MT_TXWI_LEN_PKTID_SHIFT) & MT_TXWI_LEN_PKTID_MASK)));
@@ -104,7 +108,7 @@ int rf_2a4m1_mt7601u_parse_rxwi(const uint8_t *rxwi, uint16_t rxwi_len,
 	uint16_t rate   = rf_2a4m1_get_le16(rxwi + MT_RXWI_OFF_RATE);
 
 	uint16_t mpdu_len = (uint16_t)((ctl & MT_RXWI_CTL_MPDU_LEN_MASK) >> MT_RXWI_CTL_MPDU_LEN_SHIFT);
-	if (mpdu_len < 10)                    /* the driver drops sub-header frames */
+	if (mpdu_len < 10)                    /* shorter than the shortest 802.11 header */
 		return RF_2A4M1_S8021X_ERR_INVAL;
 
 	memset(out, 0, sizeof *out);
@@ -156,13 +160,8 @@ int rf_2a4m1_mt7601u_parse_rxwi(const uint8_t *rxwi, uint16_t rxwi_len,
 	 * 1T1R silicon populates chain 0 only. SNR/freq_off are the raw snr/freq_off bytes. */
 	uint8_t gain = rxwi[MT_RXWI_OFF_GAIN];
 	/* ⚠️ KNOWN WRONG, and known why. This is a gain-RELATIVE residual, not dBm.
-	 * Mainline (mt7601u/phy.c, mt7601u_phy_get_rssi) computes:
-	 *
-	 *   val  = 8;
-	 *   val -= lna[aux_lna][bw][lna_id];    // {-2, 15, 33} for bw20
-	 *   val -= FIELD_GET(MT_RXWI_GAIN_RSSI_VAL, gain);
-	 *   val -= ee->lna_gain;                // EEPROM
-	 *   val -= ee->rssi_offset[0];          // EEPROM
+	 * The dBm value is 8, minus the gain of the amplifier stage lna_id selects ({-2, 15, 33} at
+	 * 20 MHz), minus this code, minus two per-unit EEPROM corrections (lna_gain, rssi_offset[0]).
 	 *
 	 * We omit the +8, both EEPROM corrections, and -- decisively -- the LNA
 	 * GAIN TERM, even though lna_id is extracted just below into out->antenna
@@ -240,23 +239,13 @@ int rf_2a4m1_mt7601u_remove_hdr_pad(uint32_t rf_2a4m1_rxinfo, uint8_t *data, uin
 		return MT7601U_PAD_REFUSE_SHORT;   /* no valid header, or no room for a pad and an
 		                                      * LLC/SNAP: upstream drops these too */
 
-	/* THE AUTHORITY FOR THIS RULE, read this session -- and it is NOT what an earlier draft of
-	 * this comment claimed. Upstream's own driver for this chip,
-	 * drivers/net/wireless/mediatek/mt7601u/dma.c:43-49, strips on the flag ALONE, for ANY
-	 * header width:
-	 *     hdr_len = ieee80211_get_hdrlen_from_buf(data, true_len);
-	 *     if (!hdr_len) goto bad_frame;
-	 *     if (rxwi->rxinfo & cpu_to_le32(MT_RXINFO_L2PAD)) {
-	 *             skb_put_data(skb, data, hdr_len); data += hdr_len + 2; ...
-	 * The descriptor, not the header, is what says whether the MAC padded. A first cut of this
-	 * function refused unless hdrlen == 26, attributing that gate to "mainline mt76"; that
-	 * attribution was wrong -- mt76x02's helper takes pad_len from its caller
-	 * (mt76x02_mac.c:831 -> mt76x02_util.c:595-606, `if (!len) return;`), and mt7601u never
-	 * consults a width at all. Refusing where the chip says it padded leaves 2 pad octets in
-	 * front of the payload and drops the frame: a NEW defect wearing a guard's clothes, and the
-	 * boot's census put 52 frames in exactly that bucket.
+	/* THE RULE: this chip's L2PAD flag alone says whether the MAC padded, for ANY header width
+	 * (the Linux driver relies on it too). The descriptor decides, not the header. A first cut of
+	 * this function refused unless hdrlen == 26. Refusing where the chip says it padded leaves 2
+	 * pad octets in front of the payload and drops the frame: a NEW defect wearing a guard's
+	 * clothes, and the boot's census put 52 frames in exactly that bucket.
 	 *
-	 * So the strip follows the flag, as upstream does. What the header width and the pad octets
+	 * So the strip follows the flag. What the header width and the pad octets
 	 * buy us is CLASSIFICATION, not veto: an already-4-aligned header carrying the flag, and a
 	 * header whose pad octets are not the documented zeros, are stripped AND reported -- counted
 	 * per case and dumped -- because "the descriptor and the buffer disagree" is a fact about the
@@ -314,7 +303,7 @@ int rf_2a4m1_mt7601u_usb_tx_wrap(uint8_t *out, uint16_t out_cap,
 	if (!out || !txwi || (!payload && payload_len))
 		return RF_2A4M1_S8021X_ERR_INVAL;
 
-	uint32_t body   = (uint32_t)txwi_len + payload_len;   /* skb->len at info-compute */
+	uint32_t body   = (uint32_t)txwi_len + payload_len;   
 	uint32_t padded = rf_2a4m1_round_up4(body);                    /* == TXINFO.LEN field       */
 	uint32_t total  = MT_DMA_HDR_LEN + padded + MT_DMA_FCE_LEN;
 	if (padded > MT_TXD_INFO_LEN_MASK)                    /* 16-bit LEN field           */
@@ -366,30 +355,26 @@ int rf_2a4m1_mt7601u_usb_rx_wrap(uint8_t *out, uint16_t out_cap,
 	return RF_2A4M1_S8021X_OK;
 }
 
+static bool rf_2a4m1_rx_seg_valid(uint16_t counted, uint16_t received)
+{
+	return received >= RF_2A4M1_RX_SEG_MIN && counted >= RF_2A4M1_RX_SEG_MIN && counted % 4 == 0 &&
+	       counted <= received - MT_DMA_HDRS;
+}
+
 int rf_2a4m1_mt7601u_usb_rx_unwrap(const uint8_t *in, uint16_t in_len,
                           const uint8_t **rxwi, uint16_t *rxwi_len,
                           const uint8_t **payload, uint16_t *payload_len)
 {
-	if (!in)
+	uint16_t counted = in && in_len >= RF_2A4M1_RX_SEG_MIN ? rf_2a4m1_get_le16(in) : 0;
+
+	if (!rf_2a4m1_rx_seg_valid(counted, in_len))
 		return RF_2A4M1_S8021X_ERR_INVAL;
 
-	/* min_seg_len = MT_DMA_HDR_LEN + MT_RX_INFO_LEN + sizeof(rxwi) + MT_FCE_INFO_LEN
-	 * = 4 + 4 + 28 + 4 = 40 (dma.c). Both data_len and dma_len must be >= it. */
-	uint32_t min_seg = MT_DMA_HDRS + MT7601U_RXWI_SIZE + MT_DMA_FCE_LEN;   /* 8+28+4=40 */
-	if (in_len < min_seg)
-		return RF_2A4M1_S8021X_ERR_INVAL;
-
-	uint16_t dma_len = rf_2a4m1_get_le16(in);
-	if (dma_len == 0 ||
-	    (uint32_t)dma_len + MT_DMA_HDRS > in_len ||   /* dma_len + 8 > data_len */
-	    (dma_len & 0x3u) ||                           /* not 4-aligned          */
-	    dma_len < min_seg)                            /* below the guard floor  */
-		return RF_2A4M1_S8021X_ERR_INVAL;
-
-	if (rxwi)        *rxwi        = in + MT_DMA_HDR_LEN;
+	in += MT_DMA_HDR_LEN;
+	if (rxwi)        *rxwi        = in;
 	if (rxwi_len)    *rxwi_len    = MT7601U_RXWI_SIZE;
-	if (payload)     *payload     = in + MT_DMA_HDR_LEN + MT7601U_RXWI_SIZE;
-	if (payload_len) *payload_len = (uint16_t)(dma_len - MT7601U_RXWI_SIZE);
+	if (payload)     *payload     = in + MT7601U_RXWI_SIZE;
+	if (payload_len) *payload_len = (uint16_t)(counted - MT7601U_RXWI_SIZE);
 	return RF_2A4M1_S8021X_OK;
 }
 
@@ -407,6 +392,18 @@ int rf_2a4m1_mt7601u_hal_rx_submit(struct mt7601u_hal *mh, const uint8_t *rxwi, 
 	return RF_2A4M1_S8021X_OK;
 }
 
+static uint8_t rf_2a4m1_txs_retries(uint8_t cookie, uint8_t last_mcs, bool *probe)
+{
+	uint8_t asked;
+
+	*probe = cookie >= 9;
+	if (cookie == 9)
+		asked = last_mcs ? 7 : 0;
+	else
+		asked = (uint8_t)(cookie - (*probe ? 9 : 1));
+	return asked > last_mcs ? (uint8_t)(asked - last_mcs) : 0;
+}
+
 int rf_2a4m1_mt7601u_parse_tx_status(uint32_t fifo, struct rf_2a4m1_hal_tx_status *out)
 {
 	if (!out)
@@ -418,8 +415,7 @@ int rf_2a4m1_mt7601u_parse_tx_status(uint32_t fifo, struct rf_2a4m1_hal_tx_statu
 	out->wcid   = (uint8_t)((fifo & MT_TXS_FIFO_WCID_MASK) >> MT_TXS_FIFO_WCID_SHIFT);
 	out->ampdu  = (fifo & MT_TXS_FIFO_AGGR) != 0;
 
-	/* ack/no-ack/fail: mt76_mac_fill_tx_status() sets NO_ACK when !ack_req, else STAT_ACK on
-	 * success. So acked = ack was required AND received; failed = required but not received. */
+	/* acked = ack was required AND received; failed = required but not received. */
 	bool ack_req = (fifo & MT_TXS_FIFO_ACKREQ) != 0;
 	bool success = (fifo & MT_TXS_FIFO_SUCCESS) != 0;
 	out->no_ack  = !ack_req;
@@ -427,7 +423,7 @@ int rf_2a4m1_mt7601u_parse_tx_status(uint32_t fifo, struct rf_2a4m1_hal_tx_statu
 	out->failed  = ack_req && !success;
 
 	/* The upper 16 bits are a rate word laid out exactly like the TXWI/RXWI rate_ctl
-	 * (regs.h note + mt76_mac_process_tx_rate) — decode with the shared MT_RATE_* masks. */
+	 * — decode with the shared MT_RATE_* masks. */
 	uint16_t rate = (uint16_t)((fifo & MT_TXS_FIFO_RATE_MASK) >> MT_TXS_FIFO_RATE_SHIFT);
 	uint8_t phy   = (uint8_t)((rate & MT_RATE_PHY_MASK) >> MT_RATE_PHY_SHIFT);
 	out->mcs      = (uint16_t)(rate & MT_RATE_MCS_MASK);
@@ -443,24 +439,10 @@ int rf_2a4m1_mt7601u_parse_tx_status(uint32_t fifo, struct rf_2a4m1_hal_tx_statu
 	}
 	out->n_ss = 1;                        /* 1T1R silicon */
 
-	/* Retry derivation (mt7601u_tx_pktid_dec): the MT7601U has no hardware retry field it
-	 * uses (the EXT retry register is left unread) — instead the pktid encodes the REQUESTED
-	 * rate (rate+1, +8 for a probe; MCS0/MCS7-probe share pktid 9), so retries = requested -
-	 * effective. This is the chip's ONLY rate-fallback signal at the descriptor layer; a
-	 * per-rate-stage ladder (hal_tx_status.stage[]) is not reported here, so n_stages stays 0
-	 * and the rate controller reconstructs the intermediate stages from its submitted rates. */
-	if (out->cookie) {                    /* pktid 0 disables status reporting */
-		int req = (int)out->cookie - 1;
-		uint8_t eff = (uint8_t)(out->mcs & 0x7);
-		if (req > 7) {
-			out->is_probe = true;
-			req -= 8;
-			if (req == 0 && eff)          /* MCS0 vs MCS7 share pktid 9 */
-				req = 7;
-		}
-		int retry = req - (int)eff;
-		out->retries = retry > 0 ? (uint8_t)retry : 0;
-	}
+	/* The only rate-fallback signal at the descriptor layer: no ladder per stage, so n_stages
+	 * stays 0 and the rate controller works out the stages from the rates it submitted. */
+	if (out->cookie)
+		out->retries = rf_2a4m1_txs_retries(out->cookie, (uint8_t)(out->mcs & 0x7), &out->is_probe);
 	return RF_2A4M1_S8021X_OK;
 }
 
@@ -490,8 +472,7 @@ int rf_2a4m1_mt7601u_hal_rx_bulk_in(struct mt7601u_hal *mh, const uint8_t *buf, 
 		return rc;
 
 	/* dma_len is 4-aligned (RX DMA pad), so `payload_len` is the padded span. The true
-	 * 802.11 length lives in the RXWI MPDU_LEN field (mt76_mac_process_rx derives true_len
-	 * from the descriptor, not the DMA length); clamp the span to it. */
+	 * 802.11 length lives in the RXWI MPDU_LEN field; clamp the span to it. */
 	uint32_t ctl = rf_2a4m1_get_le32(rxwi + MT_RXWI_OFF_CTL);
 	uint16_t mpdu_len = (uint16_t)((ctl & MT_RXWI_CTL_MPDU_LEN_MASK) >> MT_RXWI_CTL_MPDU_LEN_SHIFT);
 	uint16_t frame_len = mpdu_len < payload_len ? mpdu_len : payload_len;

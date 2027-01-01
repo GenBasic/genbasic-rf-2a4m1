@@ -239,9 +239,22 @@ static netdev_tx_t rf_2a4m1_ndo_start_xmit(struct sk_buff *skb,
 	struct rf_2a4m1_dev *dev = rf_2a4m1_from_ndev(ndev);
 	int ret;
 
+	if (!dev || dev->state == RF_2A4M1_STATE_REMOVING ||
+	    READ_ONCE(dev->suspended) || skb_linearize(skb)) {
+		ndev->stats.tx_dropped++;
+		dev_kfree_skb(skb);
+		return NETDEV_TX_OK;
+	}
+
 	if (ndev->ieee80211_ptr &&
 	    ndev->ieee80211_ptr->iftype == NL80211_IFTYPE_MONITOR) {
-		rf_2a4m1_usb_monitor_tx(dev, skb->data, skb->len);
+		ret = rf_2a4m1_usb_monitor_tx(dev, skb->data, skb->len);
+		if (!ret) {
+			ndev->stats.tx_packets++;
+			ndev->stats.tx_bytes += skb->len;
+		} else {
+			ndev->stats.tx_dropped++;
+		}
 		dev_kfree_skb(skb);
 		return NETDEV_TX_OK;
 	}
@@ -2290,13 +2303,16 @@ static int rf_2a4m1_cfg_add_key(struct wiphy *wiphy, rf_2a4m1_cfg_dev *cdev,
 	RF_2A4M1_KEY_LINK_ID_UNUSED;
 	if (!RF_2A4M1_KEY_TYPE_OK(type))
 		return -EOPNOTSUPP;
+	if (!params || params->key_len < 0)
+		return -EINVAL;
 	memset(&k, 0, sizeof(k));
 	k.type    = RF_2A4M1_KEY_PAIRWISE(type) ? 1 : 0;
 	k.cipher  = params->cipher & 0xff;
 	k.key_id  = key_index;
-	k.key_len = min_t(int, params->key_len, (int)sizeof(k.material));
-	if (params->key)
+	if (params->key) {
+		k.key_len = min_t(int, params->key_len, (int)sizeof(k.material));
 		memcpy(k.material, params->key, k.key_len);
+	}
 	if (mac_addr)
 		memcpy(k.peer.a, mac_addr, RF_2A4M1_ETH_ALEN);
 
@@ -2541,8 +2557,9 @@ static netdev_tx_t rf_2a4m1_aux_mon_xmit(struct sk_buff *skb,
 {
 	struct rf_2a4m1_dev *dev = rf_2a4m1_from_ndev(ndev);
 
-	if (dev && dev->hw_inited && !dev->suspended &&
+	if (dev && dev->hw_inited && !READ_ONCE(dev->suspended) &&
 	    dev->state != RF_2A4M1_STATE_REMOVING &&
+	    skb_linearize(skb) == 0 &&
 	    rf_2a4m1_usb_monitor_tx(dev, skb->data, skb->len) == 0) {
 		ndev->stats.tx_packets++;
 		ndev->stats.tx_bytes += skb->len;

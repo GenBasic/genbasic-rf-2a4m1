@@ -295,7 +295,7 @@ void rf_2a4m1_plat_crit_exit(void);
 #define MT_TXS_FIFO_RATE_MASK   0xffff0000u
 #define MT_TXS_FIFO_RATE_SHIFT  16
 #define MT_TXS_FIFO_SUCCESS     0x00000020u
-#define MT_TXS_FIFO_VALID  0x00000001u
+#define MT_TXS_FIFO_VALID       0x00000001u
 #define MT_TXS_FIFO_WCID_MASK   0x0000ff00u
 #define MT_TXS_FIFO_WCID_SHIFT  8
 #define MT_TXWI_ACK_CTL_NSEQ  0x02
