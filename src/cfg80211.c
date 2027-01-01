@@ -4559,7 +4559,8 @@ void rf_2a4m1_pno_work(struct work_struct *w)
 	u64 reqid = 0;
 	bool active;
 
-	if (!dev || dev->state == RF_2A4M1_STATE_REMOVING)
+	if (!dev || dev->state == RF_2A4M1_STATE_REMOVING ||
+	    READ_ONCE(dev->suspended))
 		return;
 	spin_lock_bh(&dev->pno_lock);
 	active = dev->pno.active;
@@ -4584,6 +4585,7 @@ void rf_2a4m1_pno_work(struct work_struct *w)
 		for (i = 0; i < 3; i++) {
 			if (!READ_ONCE(dev->pno.active) ||
 			    dev->state == RF_2A4M1_STATE_REMOVING ||
+			    READ_ONCE(dev->suspended) ||
 			    dev->scan_req || dev->sta_linked ||
 			    dev->connect_pending || dev->ap_up ||
 			    READ_ONCE(dev->roc_active))
@@ -4592,7 +4594,8 @@ void rf_2a4m1_pno_work(struct work_struct *w)
 			msleep(40);
 		}
 	}
-	if (READ_ONCE(dev->pno.active) && dev->state != RF_2A4M1_STATE_REMOVING)
+	if (READ_ONCE(dev->pno.active) && dev->state != RF_2A4M1_STATE_REMOVING &&
+	    !READ_ONCE(dev->suspended))
 		schedule_delayed_work(&dev->pno_work, msecs_to_jiffies(next_ms));
 }
 
@@ -4990,7 +4993,8 @@ void rf_2a4m1_ibss_bcn_work(struct work_struct *w)
 	int ie_n;
 	u16 bi = 100;
 
-	if (!dev || dev->state == RF_2A4M1_STATE_REMOVING)
+	if (!dev || dev->state == RF_2A4M1_STATE_REMOVING ||
+	    READ_ONCE(dev->suspended))
 		return;
 	mutex_lock(&dev->ibss_lock);
 	if (dev->ibss.state != RF_2A4M1_IBSS_STATE_JOINED) {
@@ -5032,7 +5036,7 @@ void rf_2a4m1_ibss_bcn_work(struct work_struct *w)
 
 	(void)rf_2a4m1_ap_mgmt_submit(dev, bcn, o, true);
 	if (READ_ONCE(dev->ibss.state) == RF_2A4M1_IBSS_STATE_JOINED &&
-	    dev->state != RF_2A4M1_STATE_REMOVING)
+	    dev->state != RF_2A4M1_STATE_REMOVING && !READ_ONCE(dev->suspended))
 		schedule_delayed_work(&dev->ibss_bcn_work,
 				      msecs_to_jiffies(max_t(u16, bi, 50)));
 }
@@ -5165,7 +5169,8 @@ void rf_2a4m1_mesh_bcn_work(struct work_struct *w)
 	size_t o = 0, n;
 	u16 bi = 100;
 
-	if (!dev || dev->state == RF_2A4M1_STATE_REMOVING)
+	if (!dev || dev->state == RF_2A4M1_STATE_REMOVING ||
+	    READ_ONCE(dev->suspended))
 		return;
 	mutex_lock(&dev->mesh_lock);
 	if (!dev->mesh_joined) {
@@ -5211,7 +5216,8 @@ void rf_2a4m1_mesh_bcn_work(struct work_struct *w)
 	mutex_unlock(&dev->mesh_lock);
 
 	(void)rf_2a4m1_ap_mgmt_submit(dev, bcn, o, true);
-	if (READ_ONCE(dev->mesh_joined) && dev->state != RF_2A4M1_STATE_REMOVING)
+	if (READ_ONCE(dev->mesh_joined) && dev->state != RF_2A4M1_STATE_REMOVING &&
+	    !READ_ONCE(dev->suspended))
 		schedule_delayed_work(&dev->mesh_bcn_work,
 				      msecs_to_jiffies(max_t(u16, bi, 50)));
 }
@@ -6276,6 +6282,37 @@ err_free:
 err_wiphy:
 	wiphy_unregister(dev->wiphy);
 	return ret;
+}
+
+void rf_2a4m1_cfg80211_suspend_quiesce(struct rf_2a4m1_dev *dev)
+{
+	rf_2a4m1_scan_stop(dev);
+	cancel_delayed_work_sync(&dev->connect_work);
+	cancel_delayed_work_sync(&dev->roc_work);
+	cancel_delayed_work_sync(&dev->pno_work);
+	cancel_delayed_work_sync(&dev->ibss_bcn_work);
+	cancel_delayed_work_sync(&dev->mesh_bcn_work);
+}
+
+void rf_2a4m1_cfg80211_resume_works(struct rf_2a4m1_dev *dev)
+{
+	if (!dev || dev->state == RF_2A4M1_STATE_REMOVING ||
+	    READ_ONCE(dev->suspended))
+		return;
+	if (READ_ONCE(dev->ibss.state) == RF_2A4M1_IBSS_STATE_JOINED) {
+		u16 bi = dev->ibss.beacon_int_tu ? dev->ibss.beacon_int_tu : 100;
+
+		schedule_delayed_work(&dev->ibss_bcn_work,
+				      msecs_to_jiffies(max_t(u16, bi, 50)));
+	}
+	if (READ_ONCE(dev->mesh_joined)) {
+		u16 bi = dev->mesh_beacon_int ? dev->mesh_beacon_int : 100;
+
+		schedule_delayed_work(&dev->mesh_bcn_work,
+				      msecs_to_jiffies(max_t(u16, bi, 50)));
+	}
+	if (READ_ONCE(dev->pno.active))
+		schedule_delayed_work(&dev->pno_work, msecs_to_jiffies(1000));
 }
 
 void rf_2a4m1_cfg80211_unregister(struct rf_2a4m1_dev *dev)

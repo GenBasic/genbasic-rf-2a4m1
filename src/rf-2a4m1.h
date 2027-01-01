@@ -1221,6 +1221,7 @@ void rf_2a4m1_napi_start(struct rf_2a4m1_dev *dev);
 void rf_2a4m1_napi_stop(struct rf_2a4m1_dev *dev);
 void rf_2a4m1_ba_hold_flush(struct rf_2a4m1_dev *dev);
 void rf_2a4m1_usb_quiesce(struct rf_2a4m1_dev *dev);
+void rf_2a4m1_usb_suspend_quiesce(struct rf_2a4m1_dev *dev);
 void rf_2a4m1_usb_proc_exit(void);
 extern bool rf_2a4m1_rx_gro;
 extern bool rf_2a4m1_rx_ba_reorder;
@@ -1421,6 +1422,8 @@ void rf_2a4m1_apply_rx_filter(struct rf_2a4m1_dev *dev, bool monitor);
 /* --- src/cfg80211.c --- */
 int rf_2a4m1_cfg80211_register(struct rf_2a4m1_dev *dev);
 void rf_2a4m1_cfg80211_unregister(struct rf_2a4m1_dev *dev);
+void rf_2a4m1_cfg80211_suspend_quiesce(struct rf_2a4m1_dev *dev);
+void rf_2a4m1_cfg80211_resume_works(struct rf_2a4m1_dev *dev);
 struct wiphy *rf_2a4m1_wiphy_alloc(struct device *dev);
 /*
  * Scan-mode RX harvest: while a scan dwells on a channel, publish a received

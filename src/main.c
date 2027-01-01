@@ -309,17 +309,18 @@ static int rf_2a4m1_suspend(struct usb_interface *intf, pm_message_t message)
 	if (!dev || dev->state == RF_2A4M1_STATE_REMOVING)
 		return 0;
 
-	dev->suspended = true;
+	WRITE_ONCE(dev->suspended, true);
 	if (dev->ndev)
 		netif_device_detach(dev->ndev);
 	spin_lock_bh(&dev->aux_mon_lock);
 	if (dev->aux_mon_ndev)
 		netif_device_detach(dev->aux_mon_ndev);
 	spin_unlock_bh(&dev->aux_mon_lock);
+	rf_2a4m1_cfg80211_suspend_quiesce(dev);
 	rf_2a4m1_wifi_ack_flush(dev);
 	rf_2a4m1_tx_amsdu_flush(dev, true);
 	rf_2a4m1_ap_probe_done(dev, false);
-	rf_2a4m1_usb_quiesce(dev);
+	rf_2a4m1_usb_suspend_quiesce(dev);
 	dev_info(dev->dev, "rf-2a4m1 suspended (event=0x%x)\n", message.event);
 	return 0;
 }
@@ -332,7 +333,7 @@ static int rf_2a4m1_resume(struct usb_interface *intf)
 	if (!dev || dev->state == RF_2A4M1_STATE_REMOVING)
 		return 0;
 
-	dev->suspended = false;
+	WRITE_ONCE(dev->suspended, false);
 	ret = rf_2a4m1_usb_rx_ensure(dev);
 	if (ret) {
 		dev_err(dev->dev, "rf-2a4m1 resume: rx re-arm failed (%d)\n", ret);
@@ -344,6 +345,7 @@ static int rf_2a4m1_resume(struct usb_interface *intf)
 	if (dev->aux_mon_ndev)
 		netif_device_attach(dev->aux_mon_ndev);
 	spin_unlock_bh(&dev->aux_mon_lock);
+	rf_2a4m1_cfg80211_resume_works(dev);
 	dev_info(dev->dev, "rf-2a4m1 resumed\n");
 	return 0;
 }
@@ -414,7 +416,7 @@ static int rf_2a4m1_reset_resume(struct usb_interface *intf)
 	}
 	mutex_unlock(&dev->sme_lock);
 
-	dev->suspended = false;
+	WRITE_ONCE(dev->suspended, false);
 	ret = rf_2a4m1_usb_rx_ensure(dev);
 	if (ret) {
 		dev_err(dev->dev,
@@ -432,6 +434,7 @@ static int rf_2a4m1_reset_resume(struct usb_interface *intf)
 	if (dev->aux_mon_ndev)
 		netif_device_attach(dev->aux_mon_ndev);
 	spin_unlock_bh(&dev->aux_mon_lock);
+	rf_2a4m1_cfg80211_resume_works(dev);
 	dev_info(dev->dev, "rf-2a4m1 reset_resume complete (ch=%d)\n", ch);
 	return 0;
 }

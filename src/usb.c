@@ -10303,6 +10303,22 @@ void rf_2a4m1_usb_quiesce(struct rf_2a4m1_dev *dev)
 	dev->rx_ccmp_scratch_sz = 0;
 }
 
+/*
+ * Non-destructive USB suspend quiesce: stops periodic stat/AP works, bulk-IN
+ * RX URBs + worker, and in-flight TX URBs without setting STATE_REMOVING,
+ * poisoning tx_anchor, or freeing AP PS / crypto scratch state needed across
+ * resume / reset_resume.
+ */
+void rf_2a4m1_usb_suspend_quiesce(struct rf_2a4m1_dev *dev)
+{
+	rf_2a4m1_usb_stat_stop(dev);
+	rf_2a4m1_usb_rx_stop(dev);
+	cancel_work_sync(&dev->ap_tim_work);
+	cancel_delayed_work_sync(&dev->ap_ps_retry_work);
+	cancel_delayed_work_sync(&dev->ap_grp_dtim_work);
+	cancel_delayed_work_sync(&dev->ap_txstat_work);
+}
+
 /* The two trace files outlive the device on purpose (they are read after it is gone), but not
  * the module: their read handlers are module text. */
 void rf_2a4m1_usb_proc_exit(void)
