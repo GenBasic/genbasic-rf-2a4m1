@@ -211,8 +211,8 @@ static void rf_2a4m1_aes_encrypt_4blocks_bs64(const uint16_t (*rk_bs)[8], int nr
 static void rf_2a4m1_aes_encrypt_rounds(const uint16_t (*rk_bs)[8], int nr,
                                const uint8_t in[16], uint8_t out[16]);
 static void rf_2a4m1_aff_cmov(struct rf_2a4m1_aff *r, const struct rf_2a4m1_aff *a, uint32_t flag);
-static void rf_2a4m1_bcc(const struct rf_2a4m1_aes128_ctx *k, const uint8_t iv[CTR_DRBG_BLOCKLEN],
-                const uint8_t *s, size_t s_len, uint8_t out[CTR_DRBG_BLOCKLEN]);
+static void rf_2a4m1_bcc2(const struct rf_2a4m1_aes128_ctx *k, const uint8_t *s, size_t s_len,
+                 uint8_t out[2 * CTR_DRBG_BLOCKLEN]);
 static void rf_2a4m1_be_to_fe(rf_2a4m1_fe r, const uint8_t b[32]);
 static void rf_2a4m1_bip_aad(const uint8_t *hdr, uint8_t aad[RF_2A4M1_BIP_AAD_LEN]);
 static void rf_2a4m1_bip_cmac256_compute_mic(const uint8_t *hdr, const uint8_t *body, size_t body_len,
@@ -2044,23 +2044,25 @@ static void rf_2a4m1_ctr_drbg_update(struct rf_2a4m1_ctr_drbg *d, const uint8_t 
 	rf_2a4m1_crypto_wipe(&a, sizeof a);
 }
 
-static void rf_2a4m1_bcc(const struct rf_2a4m1_aes128_ctx *k, const uint8_t iv[CTR_DRBG_BLOCKLEN],
-                const uint8_t *s, size_t s_len, uint8_t out[CTR_DRBG_BLOCKLEN])
+static void rf_2a4m1_bcc2(const struct rf_2a4m1_aes128_ctx *k, const uint8_t *s, size_t s_len,
+                 uint8_t out[2 * CTR_DRBG_BLOCKLEN])
 {
-	uint8_t chain[CTR_DRBG_BLOCKLEN];
-	uint8_t inb[CTR_DRBG_BLOCKLEN];
+	uint8_t in4[64], out4[64];
 
-	for (int j = 0; j < CTR_DRBG_BLOCKLEN; j++)   /* first block = iv (chain is 0) */
-		inb[j] = iv[j];
-	rf_2a4m1_aes128_encrypt_block(k, inb, chain);
+	memset(in4, 0, sizeof in4);
+	in4[CTR_DRBG_BLOCKLEN + 3] = 1;               /* lane 0: IV_0 = 0, lane 1: IV_1 = 1 */
+	rf_2a4m1_aes128_encrypt_4blocks(k, in4, out4);
 	for (size_t p = 0; p < s_len; p += CTR_DRBG_BLOCKLEN) {
-		for (int j = 0; j < CTR_DRBG_BLOCKLEN; j++)
-			inb[j] = (uint8_t)(chain[j] ^ s[p + j]);
-		rf_2a4m1_aes128_encrypt_block(k, inb, chain);
+		for (int j = 0; j < CTR_DRBG_BLOCKLEN; j++) {
+			in4[j] = (uint8_t)(out4[j] ^ s[p + j]);
+			in4[CTR_DRBG_BLOCKLEN + j] =
+				(uint8_t)(out4[CTR_DRBG_BLOCKLEN + j] ^ s[p + j]);
+		}
+		rf_2a4m1_aes128_encrypt_4blocks(k, in4, out4);
 	}
-	memcpy(out, chain, CTR_DRBG_BLOCKLEN);
-	rf_2a4m1_crypto_wipe(inb, sizeof inb);
-	rf_2a4m1_crypto_wipe(chain, sizeof chain);
+	memcpy(out, out4, 2 * CTR_DRBG_BLOCKLEN);
+	rf_2a4m1_crypto_wipe(in4, sizeof in4);
+	rf_2a4m1_crypto_wipe(out4, sizeof out4);
 }
 
 static bool rf_2a4m1_block_cipher_df(const uint8_t *input, size_t input_len,
@@ -2072,7 +2074,6 @@ static bool rf_2a4m1_block_cipher_df(const uint8_t *input, size_t input_len,
 	uint8_t k_bytes[CTR_DRBG_KEYLEN];
 	struct rf_2a4m1_aes128_ctx bcc_key, enc_key;
 	uint8_t temp[CTR_DRBG_KEYLEN + CTR_DRBG_BLOCKLEN];
-	size_t t_len = 0;
 	uint32_t i, l = (uint32_t)input_len, n = (uint32_t)out_len;
 	uint8_t x[CTR_DRBG_BLOCKLEN], xin[CTR_DRBG_BLOCKLEN];
 	size_t off;
@@ -2097,19 +2098,10 @@ static bool rf_2a4m1_block_cipher_df(const uint8_t *input, size_t input_len,
 		k_bytes[i] = (uint8_t)i;
 	rf_2a4m1_aes128_init(&bcc_key, k_bytes);
 
-	/* temp = BCC(K, IV_i ‖ S) for i = 0,1,... until ≥ KEYLEN + BLOCKLEN. IV_i is
-	 * the 4-octet BE counter i, zero-padded to a full block. */
-	for (i = 0; t_len < CTR_DRBG_KEYLEN + CTR_DRBG_BLOCKLEN; i++) {
-		uint8_t iv[CTR_DRBG_BLOCKLEN];
-		uint8_t blk[CTR_DRBG_BLOCKLEN];
-		memset(iv, 0, sizeof iv);
-		iv[0] = (uint8_t)(i >> 24); iv[1] = (uint8_t)(i >> 16);
-		iv[2] = (uint8_t)(i >> 8);  iv[3] = (uint8_t)i;
-		rf_2a4m1_bcc(&bcc_key, iv, s, s_len, blk);
-		memcpy(temp + t_len, blk, CTR_DRBG_BLOCKLEN);
-		t_len += CTR_DRBG_BLOCKLEN;
-		rf_2a4m1_crypto_wipe(blk, sizeof blk);
-	}
+	/* temp = BCC(K, IV_0 ‖ S) ‖ BCC(K, IV_1 ‖ S) = 32 octets (KEYLEN + BLOCKLEN). */
+	_Static_assert(CTR_DRBG_KEYLEN + CTR_DRBG_BLOCKLEN == 2 * CTR_DRBG_BLOCKLEN,
+	               "AES-128 CTR_DRBG temp must be 2 blocks");
+	rf_2a4m1_bcc2(&bcc_key, s, s_len, temp);
 
 	/* K = leftmost KEYLEN of temp; X = next BLOCKLEN; then X = AES(K,X) chained. */
 	rf_2a4m1_aes128_init(&enc_key, temp);
@@ -2242,36 +2234,36 @@ int rf_2a4m1_ctr_drbg_generate(struct rf_2a4m1_ctr_drbg *d, uint8_t *out, size_t
 	}
 
 	rf_2a4m1_aes128_init(&a, d->rf_2a4m1_key);
-	if (out_len <= 32) {
-		/* Fuse output generation (0..2 blocks) and step-6 update (2 blocks)
-		 * into a single 4-block bitsliced AES call under the same key. */
-		size_t n_out = (out_len + CTR_DRBG_BLOCKLEN - 1) / CTR_DRBG_BLOCKLEN;
-		size_t n_tot = n_out + 2;
-		memset(ctr4, 0, sizeof ctr4);
-		for (size_t k = 0; k < n_tot; k++) {
+	while (off + 64 <= out_len) {
+		for (int k = 0; k < 4; k++) {
 			rf_2a4m1_inc_v(d->v);
 			memcpy(ctr4 + CTR_DRBG_BLOCKLEN * k, d->v, CTR_DRBG_BLOCKLEN);
 		}
 		rf_2a4m1_aes128_encrypt_4blocks(&a, ctr4, ks4);
-		if (out_len)
-			memcpy(out, ks4, out_len);
-		uint8_t *upd = ks4 + CTR_DRBG_BLOCKLEN * n_out;
-		for (size_t i = 0; i < CTR_DRBG_SEEDLEN; i++)
-			upd[i] ^= add[i];
-		memcpy(d->rf_2a4m1_key, upd, CTR_DRBG_KEYLEN);
-		memcpy(d->v, upd + CTR_DRBG_KEYLEN, CTR_DRBG_BLOCKLEN);
-	} else {
-		while (off + 64 <= out_len) {
-			for (int k = 0; k < 4; k++) {
+		memcpy(out + off, ks4, 64);
+		off += 64;
+	}
+	{
+		size_t rem = out_len - off;
+		if (rem <= 32) {
+			/* Fuse remaining output (0..2 blocks) and step-6 update (2 blocks)
+			 * into a single 4-block bitsliced AES call under the same key. */
+			size_t n_out = (rem + CTR_DRBG_BLOCKLEN - 1) / CTR_DRBG_BLOCKLEN;
+			size_t n_tot = n_out + 2;
+			memset(ctr4, 0, sizeof ctr4);
+			for (size_t k = 0; k < n_tot; k++) {
 				rf_2a4m1_inc_v(d->v);
 				memcpy(ctr4 + CTR_DRBG_BLOCKLEN * k, d->v, CTR_DRBG_BLOCKLEN);
 			}
 			rf_2a4m1_aes128_encrypt_4blocks(&a, ctr4, ks4);
-			memcpy(out + off, ks4, 64);
-			off += 64;
-		}
-		size_t rem = out_len - off;
-		if (rem > CTR_DRBG_BLOCKLEN) {
+			if (rem)
+				memcpy(out + off, ks4, rem);
+			uint8_t *upd = ks4 + CTR_DRBG_BLOCKLEN * n_out;
+			for (size_t i = 0; i < CTR_DRBG_SEEDLEN; i++)
+				upd[i] ^= add[i];
+			memcpy(d->rf_2a4m1_key, upd, CTR_DRBG_KEYLEN);
+			memcpy(d->v, upd + CTR_DRBG_KEYLEN, CTR_DRBG_BLOCKLEN);
+		} else {
 			size_t nblks = (rem + CTR_DRBG_BLOCKLEN - 1) / CTR_DRBG_BLOCKLEN;
 			memset(ctr4, 0, sizeof ctr4);
 			for (size_t k = 0; k < nblks; k++) {
@@ -2280,12 +2272,8 @@ int rf_2a4m1_ctr_drbg_generate(struct rf_2a4m1_ctr_drbg *d, uint8_t *out, size_t
 			}
 			rf_2a4m1_aes128_encrypt_4blocks(&a, ctr4, ks4);
 			memcpy(out + off, ks4, rem);
-		} else if (rem > 0) {
-			rf_2a4m1_inc_v(d->v);
-			rf_2a4m1_aes128_encrypt_block(&a, d->v, ks4);
-			memcpy(out + off, ks4, rem);
+			rf_2a4m1_ctr_drbg_update_ctx(d, &a, add);   /* step 6: reuse schedule &a */
 		}
-		rf_2a4m1_ctr_drbg_update_ctx(d, &a, add);   /* step 6: reuse schedule &a */
 	}
 	d->reseed_counter++;
 
