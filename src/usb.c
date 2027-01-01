@@ -7434,6 +7434,34 @@ struct rf_2a4m1_rx_cb {
 
 static int rf_2a4m1_ap_find(struct rf_2a4m1_dev *dev, const u8 *mac);
 
+/* Access point: is this data frame new? Nothing reorders between the radio and here, so its
+ * packet number counts at once. The chip does not say which key it used: just after a rekey a
+ * high number belongs to the old key, and would make a replay of all that follows. */
+static bool rf_2a4m1_ap_rx_fresh(struct rf_2a4m1_dev *dev, int idx, const u8 *mpdu, u64 pn)
+{
+	unsigned int tid = rf_2a4m1_pn_replay_tid(mpdu);
+
+	if (dev->ap_ptk_old_pn[idx] && pn > dev->ap_ptk_old_pn[idx] / 2 &&
+	    time_before(jiffies, dev->ap_ptk_at[idx] + HZ / 5))
+		return false;
+	if (!rf_2a4m1_pn_replay_ok(&dev->ap_data_replay[idx], tid, pn))
+		return false;
+	rf_2a4m1_pn_replay_commit(&dev->ap_data_replay[idx], tid, pn);
+	return true;
+}
+
+static void rf_2a4m1_ap_rx_new_key(struct rf_2a4m1_dev *dev, int idx)
+{
+	u64 old = 0;
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(dev->ap_data_replay[idx].highest); i++)
+		old = max_t(u64, old, dev->ap_data_replay[idx].highest[i]);
+	rf_2a4m1_pn_replay_reset(&dev->ap_data_replay[idx]);
+	dev->ap_ptk_old_pn[idx] = old;
+	dev->ap_ptk_at[idx] = jiffies;
+}
+
 /* Access point: a station's frame for another station, or for everybody, goes back on the air.
  * Returns whether it is for our own stack as well. An EAPOL frame is for us only. */
 static bool rf_2a4m1_ap_forward(struct rf_2a4m1_dev *dev, const struct sk_buff *skb)
@@ -7873,6 +7901,17 @@ static bool rf_2a4m1_rx_to_netdev(struct rf_2a4m1_dev *dev,
 						rx_pn_tid = (u8)tid;
 						rx_has_pn = true;
 					}
+					if (dev->ap_up && !is_multicast_ether_addr(hdr->addr1)) {
+						int aidx = rf_2a4m1_ap_find(dev, data + 10);
+
+						if (aidx >= 0 && dev->ap_sta_key[aidx] &&
+						    !rf_2a4m1_ap_rx_fresh(dev, aidx, data, pn)) {
+							atomic_inc(&dev->rx_nd_ccmp_replay);
+							ndev->stats.rx_dropped++;
+							ndev->stats.rx_errors++;
+							return true;
+						}
+					}
 					body     += 8;	/* CCMP header retained -> skip it */
 					body_len -= 8;
 				}
@@ -7910,7 +7949,7 @@ static bool rf_2a4m1_rx_to_netdev(struct rf_2a4m1_dev *dev,
 							dev->ap_ptk[aidx], decbuf, len,
 							&rx_pn, NULL);
 					if (r < 0 || rx_pn == 0 ||
-					    rx_pn <= dev->ap_ptk_data_rx_pn[aidx]) {
+					    !rf_2a4m1_ap_rx_fresh(dev, aidx, data, rx_pn)) {
 						ndev->stats.rx_dropped++;
 						ndev->stats.rx_errors++;
 						if (r >= 0)
@@ -7921,7 +7960,6 @@ static bool rf_2a4m1_rx_to_netdev(struct rf_2a4m1_dev *dev,
 							kfree(decbuf);
 						return true;
 					}
-					dev->ap_ptk_data_rx_pn[aidx] = rx_pn;
 					body     = decbuf;
 					body_len = (u16)r;
 					goto ap_sw_decrypted;
@@ -9763,7 +9801,7 @@ static void rf_2a4m1_rx_process_seg(struct rf_2a4m1_dev *dev,
 				if (flen >= 22 &&
 				    ether_addr_equal(info.data + 16, dev->connect_bssid)) {
 					dev->dbg_ap_sub[sub]++;
-					if (dev->scan_req)
+					if (rf_2a4m1_sweeping(dev))
 						dev->dbg_ap_sub_scan[sub]++;
 					/*
 					 * The FCS question, on the frame where the answer
@@ -12159,7 +12197,7 @@ static void rf_2a4m1_stat_worker(struct work_struct *w)
 		}
 		if (dev->sta_linked && READ_ONCE(dev->ps_enabled) &&
 		    !READ_ONCE(dev->sta_in_ps) && !dev->roc_active &&
-		    !dev->scan_req && !dev->ap_up) {
+		    !rf_2a4m1_sweeping(dev) && !dev->ap_up) {
 			int to = READ_ONCE(dev->ps_timeout);
 			unsigned int idle_ms = (to > 0) ? (unsigned int)to : 500u;
 
@@ -12179,7 +12217,7 @@ static void rf_2a4m1_stat_worker(struct work_struct *w)
 		spin_unlock_bh(&dev->ap_airtime_lock);
 	}
 	if (dev->hw_inited && dev->cur_channel > 0 && !dev->scanning &&
-	    !READ_ONCE(dev->roc_active) && !dev->scan_req &&
+	    !READ_ONCE(dev->roc_active) && !rf_2a4m1_sweeping(dev) &&
 	    dev->stat_tick % (1000 / RF_2A4M1_STAT_POLL_MS) == 0) {
 		u16 sfreq = (u16)ieee80211_channel_to_frequency(
 			dev->cur_channel, NL80211_BAND_2GHZ);
@@ -13680,7 +13718,7 @@ static void rf_2a4m1_ap_clear_sta_pmf(struct rf_2a4m1_dev *dev, int idx)
 	dev->ap_ptk_tx_pn[idx] = 0;
 	dev->ap_ptk_rx_pn[idx] = 0;
 	dev->ap_ptk_data_tx_pn[idx] = 0;
-	dev->ap_ptk_data_rx_pn[idx] = 0;
+	rf_2a4m1_ap_rx_new_key(dev, idx);
 	memzero_explicit(dev->ap_ptk[idx], sizeof(dev->ap_ptk[idx]));
 }
 
@@ -14962,7 +15000,7 @@ static int rf_2a4m1_ap_set_key(struct rf_2a4m1_dev *dev,
 			dev->ap_ptk_tx_pn[idx] = 0;
 			dev->ap_ptk_rx_pn[idx] = 0;
 			dev->ap_ptk_data_tx_pn[idx] = 0;
-			dev->ap_ptk_data_rx_pn[idx] = 0;
+			rf_2a4m1_ap_rx_new_key(dev, idx);
 			dev->ap_sta_key[idx] = true;
 			if (!sw_gcmp)
 				rf_2a4m1_ap_keyop_wrote(dev, wcid,

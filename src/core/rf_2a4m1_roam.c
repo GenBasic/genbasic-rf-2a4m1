@@ -1149,7 +1149,7 @@ bool rf_2a4m1_rf_freq_cal_step(struct rf_2a4m1_rf_freq_cal *fc, int32_t *new_cap
 	int32_t delta = 0;
 	int32_t next;
 
-	if (!fc || fc->foff_count < fc->min_samples)
+	if (!fc || fc->foff_count == 0u || fc->foff_count < fc->min_samples)
 		return false;
 
 	avg = fc->foff_sum / (int32_t)fc->foff_count;
@@ -1236,6 +1236,8 @@ int32_t rf_2a4m1_rf_tssi_update(struct rf_2a4m1_rf_tssi_loop *tl, int32_t raw_ts
 		: ((tl->ewma_tssi_q3 - 4) / 8);
 
 	/* Positive error (ref > measured) means PA power dropped -> boost comp_qdbm. */
+	if (tl->slope_q8 <= 0)
+		return tl->comp_qdbm;
 	err_tssi = tl->ref_tssi - avg_tssi;
 	err_qdbm = (err_tssi * 256) / tl->slope_q8;
 

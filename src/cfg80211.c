@@ -189,7 +189,7 @@ static int rf_2a4m1_ndo_set_mac_address(struct net_device *ndev, void *addr)
 static void rf_2a4m1_scan_stop(struct rf_2a4m1_dev *dev);
 
 static void rf_2a4m1_roc_cancel_all(struct rf_2a4m1_dev *dev);
-static void rf_2a4m1_pno_cancel_all(struct rf_2a4m1_dev *dev, bool notify);
+static void rf_2a4m1_pno_cancel_all(struct rf_2a4m1_dev *dev);
 static void rf_2a4m1_ibss_stop(struct rf_2a4m1_dev *dev);
 static void rf_2a4m1_mesh_stop(struct rf_2a4m1_dev *dev);
 static void rf_2a4m1_mesh_rx_beacon(struct rf_2a4m1_dev *dev, const u8 *frame,
@@ -203,7 +203,7 @@ static int rf_2a4m1_ndo_stop(struct net_device *ndev)
 	/* cfg80211 frees the scan request on NETDEV_DOWN, so the sweep must be over by then. */
 	rf_2a4m1_scan_stop(dev);
 	rf_2a4m1_roc_cancel_all(dev);
-	rf_2a4m1_pno_cancel_all(dev, true);
+	rf_2a4m1_pno_cancel_all(dev);
 	rf_2a4m1_ibss_stop(dev);
 	rf_2a4m1_mesh_stop(dev);
 	rf_2a4m1_tdls_clear_all(dev);
@@ -497,7 +497,7 @@ static void rf_2a4m1_tx_resume(struct rf_2a4m1_dev *dev)
 	bool scanning;
 
 	spin_lock_bh(&dev->scan_lock);
-	scanning = dev->scan_req != NULL;
+	scanning = rf_2a4m1_sweeping(dev);
 	spin_unlock_bh(&dev->scan_lock);
 	if (!scanning && netif_running(dev->ndev))
 		netif_wake_queue(dev->ndev);
@@ -1087,7 +1087,7 @@ void rf_2a4m1_scan_rx_bss(struct rf_2a4m1_dev *dev, const u8 *frame, u16 len,
 		return;
 
 	spin_lock_bh(&dev->scan_lock);
-	freq = dev->scan_req ? dev->scan_cur_freq : 0;
+	freq = rf_2a4m1_sweeping(dev) ? dev->scan_cur_freq : 0;
 	spin_unlock_bh(&dev->scan_lock);
 	spin_lock_bh(&dev->pno_lock);
 	pno_active = dev->pno.active;
@@ -1141,7 +1141,11 @@ void rf_2a4m1_scan_rx_bss(struct rf_2a4m1_dev *dev, const u8 *frame, u16 len,
 			pno_reqid = dev->pno.reqid;
 		}
 		spin_unlock_bh(&dev->pno_lock);
-		if (matched)
+		/* A sweep reports once, at its end: userspace picks from all it found, and would
+		 * end the sweep by connecting to the first. */
+		if (matched && READ_ONCE(dev->scan_sched))
+			WRITE_ONCE(dev->pno_hit, true);
+		else if (matched)
 			cfg80211_sched_scan_results(dev->wiphy, pno_reqid);
 	}
 	/* IBSS beacon RX -> core §11.1.3.4 TSF merge FSM. */
@@ -1373,16 +1377,22 @@ static void rf_2a4m1_scan_send_nullfunc(struct rf_2a4m1_dev *dev, bool ps)
 
 static void rf_2a4m1_scan_finish(struct rf_2a4m1_dev *dev, bool aborted)
 {
+	struct cfg80211_sched_scan_request *sched;
 	struct cfg80211_scan_request *req;
 	struct cfg80211_scan_info info = { .aborted = aborted };
 	bool linked = dev->sta_linked && dev->connect_chan;
+	u64 reqid;
 
+	/* With scan_sched cleared .sched_scan_stop no longer waits for us: read it here only. */
 	spin_lock_bh(&dev->scan_lock);
 	req = dev->scan_req;
+	sched = dev->scan_sched;
+	reqid = sched ? sched->reqid : 0;
 	dev->scan_req = NULL;
+	dev->scan_sched = NULL;
 	dev->scan_cur_freq = 0;
 	spin_unlock_bh(&dev->scan_lock);
-	if (req) {
+	if (req || sched) {
 		/* Back to our AP's channel before anything is sent or reported. */
 		if (linked && dev->state != RF_2A4M1_STATE_REMOVING) {
 			struct rf_2a4m1_chan_def home = {
@@ -1399,8 +1409,13 @@ static void rf_2a4m1_scan_finish(struct rf_2a4m1_dev *dev, bool aborted)
 				rf_2a4m1_scan_send_nullfunc(dev, false);
 		}
 		rf_2a4m1_tx_resume(dev);
-		cfg80211_scan_done(req, &info);
+		if (req)
+			cfg80211_scan_done(req, &info);
+		else if (xchg(&dev->pno_hit, false))
+			cfg80211_sched_scan_results(dev->wiphy, reqid);
 	}
+	if (sched)
+		return;			/* every few seconds: not the report below */
 
 	/*
 	 * ============ §9 IT-197: WHERE DOES THE SCAN LOSE THE BEACONS? ============
@@ -1476,15 +1491,16 @@ static const u8 rf_2a4m1_scan_supp_rates[8] = {
  * never reaches a USB transfer directly.
  */
 static void rf_2a4m1_scan_tx_probes(struct rf_2a4m1_dev *dev,
-				    struct cfg80211_scan_request *req)
+				    const struct cfg80211_ssid *ssids, int n_ssids,
+				    const u8 *ie, size_t req_ie_len)
 {
 	static const rf_2a4m1_mac_addr bcast = {
 		{ 0xff, 0xff, 0xff, 0xff, 0xff, 0xff }
 	};
 	u8 buf[RF_2A4M1_SCAN_PROBE_MAX];
 	struct rf_2a4m1_tx_params tp;
-	size_t ie_len = min_t(size_t, req->ie_len, RF_2A4M1_SCAN_IE_MAX);
-	unsigned int i;
+	size_t ie_len = min_t(size_t, req_ie_len, RF_2A4M1_SCAN_IE_MAX);
+	int i;
 
 	/* Cleartext (WIV) OFDM-6M mgmt, mirroring the core SME's mgmt tx_params. */
 	memset(&tp, 0, sizeof(tp));
@@ -1497,18 +1513,18 @@ static void rf_2a4m1_scan_tx_probes(struct rf_2a4m1_dev *dev,
 	tp.n_ss     = 1;
 	tp.key_slot = 0xff;
 
-	/* i == 0 is the wildcard; i >= 1 walks req->ssids[] for directed probes. */
-	for (i = 0; i <= req->n_ssids; i++) {
+	/* i == 0 is the wildcard; i >= 1 walks ssids[] for directed probes. */
+	for (i = 0; i <= n_ssids; i++) {
 		const u8 *ssid = NULL;
 		u8 ssid_len = 0;
 		struct rf_2a4m1_mpdu m;
 		size_t n;
 
 		if (i > 0) {
-			ssid_len = req->ssids[i - 1].ssid_len;
+			ssid_len = ssids[i - 1].ssid_len;
 			if (!ssid_len)
 				continue;	/* wildcard already sent at i == 0 */
-			ssid = req->ssids[i - 1].ssid;
+			ssid = ssids[i - 1].ssid;
 		}
 
 		n = rf_2a4m1_mgmt_build_probe_req(buf, sizeof(buf), &bcast,
@@ -1520,7 +1536,7 @@ static void rf_2a4m1_scan_tx_probes(struct rf_2a4m1_dev *dev,
 		if (!n)
 			continue;
 		if (ie_len && n + ie_len <= sizeof(buf)) {
-			memcpy(buf + n, req->ie, ie_len);
+			memcpy(buf + n, ie, ie_len);
 			n += ie_len;
 		}
 
@@ -1540,18 +1556,21 @@ static void rf_2a4m1_scan_worker(struct work_struct *w)
 {
 	struct rf_2a4m1_dev *dev =
 		container_of(to_delayed_work(w), struct rf_2a4m1_dev, scan_work);
+	struct cfg80211_sched_scan_request *sched;
 	struct cfg80211_scan_request *req;
 	struct ieee80211_channel *chan;
 	struct rf_2a4m1_chan_def cd;
 	unsigned int idx;
 	int tuned;
 
+	/* Whoever ends the sweep from outside waits for this work first, so both stay valid. */
 	spin_lock_bh(&dev->scan_lock);
 	req = dev->scan_req;
+	sched = dev->scan_sched;
 	idx = dev->scan_chan_idx;
 	spin_unlock_bh(&dev->scan_lock);
 
-	if (!req)
+	if (!req && !sched)
 		return;				/* already finished / aborted */
 	if (dev->state == RF_2A4M1_STATE_REMOVING || dev->scan_aborted) {
 		rf_2a4m1_scan_finish(dev, true);
@@ -1564,7 +1583,7 @@ static void rf_2a4m1_scan_worker(struct work_struct *w)
 	if (dev->scan_cur_freq)
 		rf_2a4m1_scan_rx_energy_report(dev, dev->scan_cur_freq);
 
-	if (idx >= req->n_channels) {
+	if (idx >= (req ? req->n_channels : sched->n_channels)) {
 		rf_2a4m1_scan_finish(dev, false);	/* swept every channel */
 		return;
 	}
@@ -1576,7 +1595,7 @@ static void rf_2a4m1_scan_worker(struct work_struct *w)
 		msleep(5);
 	}
 
-	chan = req->channels[idx];
+	chan = req ? req->channels[idx] : sched->channels[idx];
 	cd.band	       = RF_2A4M1_HAL_BAND_2G4;
 	cd.center_mhz  = chan->center_freq;
 	cd.center2_mhz = 0;
@@ -1601,9 +1620,15 @@ static void rf_2a4m1_scan_worker(struct work_struct *w)
 
 	/* Active probe only where the request is active (n_ssids > 0) and the
 	 * regulatory rules permit initiating radiation on this channel. */
-	if (tuned == 0 && req->n_ssids > 0 &&
-	    !(chan->flags & IEEE80211_CHAN_NO_IR))
-		rf_2a4m1_scan_tx_probes(dev, req);
+	if (tuned == 0 && (req ? req->n_ssids : sched->n_ssids) > 0 &&
+	    !(chan->flags & IEEE80211_CHAN_NO_IR)) {
+		if (req)
+			rf_2a4m1_scan_tx_probes(dev, req->ssids, req->n_ssids, req->ie,
+						req->ie_len);
+		else
+			rf_2a4m1_scan_tx_probes(dev, sched->ssids, sched->n_ssids, sched->ie,
+						sched->ie_len);
+	}
 
 	schedule_delayed_work(&dev->scan_work,
 			      msecs_to_jiffies(RF_2A4M1_SCAN_DWELL_MS));
@@ -1621,7 +1646,7 @@ static void rf_2a4m1_scan_stop(struct rf_2a4m1_dev *dev)
 	spin_unlock_bh(&dev->scan_lock);
 	cancel_delayed_work_sync(&dev->scan_work);
 	spin_lock_bh(&dev->scan_lock);
-	running = dev->scan_req != NULL;
+	running = rf_2a4m1_sweeping(dev);
 	spin_unlock_bh(&dev->scan_lock);
 	if (running)
 		rf_2a4m1_scan_finish(dev, true);
@@ -1630,24 +1655,27 @@ static void rf_2a4m1_scan_stop(struct rf_2a4m1_dev *dev)
 /* ================================================================== */
 /* cfg80211 ops.                                                      */
 /* ================================================================== */
-static int rf_2a4m1_cfg_scan(struct wiphy *wiphy,
-			     struct cfg80211_scan_request *req)
+/* A sweep would hop under the handshake, an active ROC, or take our own network off its channel. */
+static bool rf_2a4m1_sweep_may_start(struct rf_2a4m1_dev *dev)
 {
-	struct rf_2a4m1_dev *dev = rf_2a4m1_from_wiphy(wiphy);
+	return dev->state != RF_2A4M1_STATE_REMOVING && !READ_ONCE(dev->suspended) &&
+	       !dev->connect_pending && !dev->ap_up && !READ_ONCE(dev->roc_active) &&
+	       READ_ONCE(dev->ibss.state) != RF_2A4M1_IBSS_STATE_JOINED &&
+	       !READ_ONCE(dev->mesh_joined) && !rf_2a4m1_sweeping(dev);
+}
+
+static int rf_2a4m1_sweep_start(struct rf_2a4m1_dev *dev, struct cfg80211_scan_request *req,
+				struct cfg80211_sched_scan_request *sched)
+{
 	int ret;
 
-	if (dev->state == RF_2A4M1_STATE_REMOVING)
-		return -ENODEV;
-	/* A sweep would hop under the handshake, an active ROC, or take our own BSS off its channel. */
-	if (dev->connect_pending || dev->ap_up || READ_ONCE(dev->roc_active))
-		return -EBUSY;
-
 	spin_lock_bh(&dev->scan_lock);
-	if (dev->scan_req) {			/* one scan at a time */
+	if (!rf_2a4m1_sweep_may_start(dev)) {
 		spin_unlock_bh(&dev->scan_lock);
 		return -EBUSY;
 	}
 	dev->scan_req	   = req;
+	dev->scan_sched	   = sched;
 	dev->scan_chan_idx = 0;
 	dev->scan_cur_freq = 0;
 	dev->scan_aborted  = false;
@@ -1664,17 +1692,33 @@ static int rf_2a4m1_cfg_scan(struct wiphy *wiphy,
 	if (ret) {
 		spin_lock_bh(&dev->scan_lock);
 		dev->scan_req = NULL;
+		dev->scan_sched = NULL;
 		spin_unlock_bh(&dev->scan_lock);
 		dev_warn(dev->dev, "scan: RX bring-up failed (%d)\n", ret);
 		return ret;
 	}
-
-	dev_info(dev->dev, "scan: %u channels, %u ssids, %zu ie bytes\n",
-		 req->n_channels, req->n_ssids, req->ie_len);
 	/* Data sent on another channel is lost; scan_finish opens the queue again. */
 	if (dev->sta_linked)
 		netif_stop_queue(dev->ndev);
 	schedule_delayed_work(&dev->scan_work, 0);
+	return 0;
+}
+
+static int rf_2a4m1_cfg_scan(struct wiphy *wiphy,
+			     struct cfg80211_scan_request *req)
+{
+	struct rf_2a4m1_dev *dev = rf_2a4m1_from_wiphy(wiphy);
+	int ret;
+
+	if (dev->state == RF_2A4M1_STATE_REMOVING)
+		return -ENODEV;
+	if (READ_ONCE(dev->scan_sched))
+		rf_2a4m1_scan_stop(dev);	/* somebody waits for this one; that one comes again */
+	ret = rf_2a4m1_sweep_start(dev, req, NULL);
+	if (ret)
+		return ret;
+	dev_info(dev->dev, "scan: %u channels, %u ssids, %zu ie bytes\n",
+		 req->n_channels, req->n_ssids, req->ie_len);
 	return 0;
 }
 
@@ -2391,13 +2435,17 @@ static int rf_2a4m1_cfg_get_key(struct wiphy *wiphy, rf_2a4m1_cfg_dev *cdev,
 	(void)mac_addr;
 	if (!callback)
 		return -EINVAL;
-	if (!RF_2A4M1_KEY_TYPE_OK(type) || RF_2A4M1_KEY_PAIRWISE(type) ||
-	    (key_index != 4 && key_index != 5))
+	if (!RF_2A4M1_KEY_TYPE_OK(type) || RF_2A4M1_KEY_PAIRWISE(type))
 		return -ENOENT;
-	if (!dev->ap_igtk_valid[key_index - 4])
+	if ((key_index == 4 || key_index == 5) && dev->ap_igtk_valid[key_index - 4])
+		ipn = READ_ONCE(dev->ap_igtk_ipn);
+	else if (dev->ap_gtk_valid && dev->ap_gtk_id == key_index &&
+		 (dev->ap_gtk_cipher == RF_2A4M1_PMF_CIPHER_GCMP128 ||
+		  dev->ap_gtk_cipher == RF_2A4M1_PMF_CIPHER_GCMP256))
+		ipn = READ_ONCE(dev->ap_gtk_tx_pn);	/* with CCMP the chip counts */
+	else
 		return -ENOENT;
 	memset(&params, 0, sizeof(params));
-	ipn = READ_ONCE(dev->ap_igtk_ipn);
 	for (i = 0; i < 6; i++)
 		seq[i] = (u8)(ipn >> (8 * i));
 	params.seq = seq;
@@ -3206,7 +3254,7 @@ static int rf_2a4m1_do_roc(struct rf_2a4m1_dev *dev, struct wireless_dev *wdev,
 		return -EINVAL;
 	if (chan->band != NL80211_BAND_2GHZ)
 		return -EINVAL;
-	if (READ_ONCE(dev->roc_active) || dev->scan_req || dev->connect_pending)
+	if (READ_ONCE(dev->roc_active) || rf_2a4m1_sweeping(dev) || dev->connect_pending)
 		return -EBUSY;
 	ch = ieee80211_frequency_to_channel(chan->center_freq);
 	if (ch < 1 || ch > 14)
@@ -4139,7 +4187,7 @@ static int rf_2a4m1_cfg_set_power_mgmt(struct wiphy *wiphy,
 		rf_2a4m1_sta_tx_null_pm(dev, false);
 		WRITE_ONCE(dev->sta_in_ps, false);
 	} else if (enabled && dev->sta_linked && !READ_ONCE(dev->sta_in_ps) &&
-		   timeout == 0 && !dev->roc_active && !dev->scan_req) {
+		   timeout == 0 && !dev->roc_active && !rf_2a4m1_sweeping(dev)) {
 		rf_2a4m1_sta_tx_null_pm(dev, true);
 		WRITE_ONCE(dev->sta_in_ps, true);
 	}
@@ -4606,69 +4654,73 @@ static const struct ethtool_ops rf_2a4m1_ethtool_ops = {
 	.get_ethtool_stats	= rf_2a4m1_ethtool_get_stats,
 };
 
-static void rf_2a4m1_pno_cancel_all(struct rf_2a4m1_dev *dev, bool notify)
+/* cfg80211 frees the request once this is over. */
+static void rf_2a4m1_pno_cancel_all(struct rf_2a4m1_dev *dev)
 {
-	u64 reqid = 0;
-	bool was_active = false;
-
-	if (!dev)
-		return;
-	cancel_delayed_work_sync(&dev->pno_work);
 	spin_lock_bh(&dev->pno_lock);
-	if (dev->pno.active) {
-		was_active = true;
-		reqid = dev->pno.reqid;
-		rf_2a4m1_pno_stop(&dev->pno);
-	}
+	rf_2a4m1_pno_stop(&dev->pno);
 	spin_unlock_bh(&dev->pno_lock);
-	if (notify && was_active && dev->wiphy)
-		cfg80211_sched_scan_stopped(dev->wiphy, reqid);
+	cancel_delayed_work_sync(&dev->pno_work);
+	if (READ_ONCE(dev->scan_sched))
+		rf_2a4m1_scan_stop(dev);
+	dev->pno_req = NULL;
+}
+
+/* The wiphy mutex keeps .scan, .connect and .start_ap out. .sched_scan_stop holds it while it
+ * waits for the work, so the work only ever tries it. */
+static bool rf_2a4m1_pno_trylock(struct wiphy *wiphy)
+{
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 12, 0)
+	return mutex_trylock(&wiphy->mtx);
+#else
+	return rtnl_trylock();
+#endif
+}
+
+static void rf_2a4m1_pno_unlock(struct wiphy *wiphy)
+{
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 12, 0)
+	mutex_unlock(&wiphy->mtx);
+#else
+	rtnl_unlock();
+#endif
 }
 
 void rf_2a4m1_pno_work(struct work_struct *w)
 {
 	struct rf_2a4m1_dev *dev =
 		container_of(to_delayed_work(w), struct rf_2a4m1_dev, pno_work);
-	u32 next_ms = 0;
-	u64 reqid = 0;
-	bool active;
+	struct cfg80211_sched_scan_request *req = NULL;
+	u32 next_ms = 1000;		/* the radio is in use: soon again */
 
-	if (!dev || dev->state == RF_2A4M1_STATE_REMOVING ||
-	    READ_ONCE(dev->suspended))
+	if (dev->state == RF_2A4M1_STATE_REMOVING || READ_ONCE(dev->suspended) ||
+	    !READ_ONCE(dev->pno.active))
 		return;
-	spin_lock_bh(&dev->pno_lock);
-	active = dev->pno.active;
-	if (active) {
-		reqid = dev->pno.reqid;
-		rf_2a4m1_pno_clear_results(&dev->pno);
-		next_ms = rf_2a4m1_pno_next_interval_ms(&dev->pno);
-	}
-	spin_unlock_bh(&dev->pno_lock);
-	if (!active)
-		return;
-	if (next_ms == 0) {
-		cfg80211_sched_scan_stopped(dev->wiphy, reqid);
-		return;
-	}
-	/* If idle, tune channels 1/6/11 briefly so passive beacons feed pno_on_bss. */
-	if (!dev->sta_linked && !dev->connect_pending && !dev->ap_up &&
-	    !dev->scan_req && !READ_ONCE(dev->roc_active)) {
-		static const int pno_chs[3] = { 1, 6, 11 };
-		int i;
-
-		for (i = 0; i < 3; i++) {
-			if (!READ_ONCE(dev->pno.active) ||
-			    dev->state == RF_2A4M1_STATE_REMOVING ||
-			    READ_ONCE(dev->suspended) ||
-			    dev->scan_req || dev->sta_linked ||
-			    dev->connect_pending || dev->ap_up ||
-			    READ_ONCE(dev->roc_active))
-				break;
-			(void)rf_2a4m1_do_set_channel(dev, pno_chs[i]);
-			msleep(40);
+	if (!rf_2a4m1_pno_trylock(dev->wiphy))
+		goto again;
+	if (rf_2a4m1_sweep_may_start(dev)) {
+		spin_lock_bh(&dev->pno_lock);
+		if (dev->pno.active) {
+			req = dev->pno_req;
+			next_ms = rf_2a4m1_pno_next_interval_ms(&dev->pno);
+			if (next_ms)
+				rf_2a4m1_pno_clear_results(&dev->pno);
+			else
+				rf_2a4m1_pno_stop(&dev->pno);
 		}
+		spin_unlock_bh(&dev->pno_lock);
+		if (req && next_ms)
+			(void)rf_2a4m1_sweep_start(dev, NULL, req);
+		else if (req)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 12, 0)
+			cfg80211_sched_scan_stopped_locked(dev->wiphy, req->reqid);
+#else
+			cfg80211_sched_scan_stopped_rtnl(dev->wiphy, req->reqid);
+#endif
 	}
-	if (READ_ONCE(dev->pno.active) && dev->state != RF_2A4M1_STATE_REMOVING &&
+	rf_2a4m1_pno_unlock(dev->wiphy);
+again:
+	if (next_ms && READ_ONCE(dev->pno.active) && dev->state != RF_2A4M1_STATE_REMOVING &&
 	    !READ_ONCE(dev->suspended))
 		schedule_delayed_work(&dev->pno_work, msecs_to_jiffies(next_ms));
 }
@@ -4678,7 +4730,6 @@ static int rf_2a4m1_cfg_sched_scan_start(struct wiphy *wiphy,
 					 struct cfg80211_sched_scan_request *req)
 {
 	struct rf_2a4m1_dev *dev = rf_2a4m1_from_wiphy(wiphy);
-	u32 first_ms = 10000;
 	int i;
 
 	(void)ndev;
@@ -4710,8 +4761,6 @@ static int rf_2a4m1_cfg_sched_scan_start(struct wiphy *wiphy,
 			rf_2a4m1_pno_add_plan(&dev->pno, iv_ms,
 					      req->scan_plans[i].iterations);
 		}
-		first_ms = req->scan_plans[0].interval ?
-			   req->scan_plans[0].interval * 1000u : 10000u;
 	} else {
 		rf_2a4m1_pno_add_plan(&dev->pno, 10000u, 0);
 	}
@@ -4721,9 +4770,10 @@ static int rf_2a4m1_cfg_sched_scan_start(struct wiphy *wiphy,
 		spin_unlock_bh(&dev->pno_lock);
 		return -EINVAL;
 	}
+	dev->pno_req = req;
+	dev->pno_hit = false;
 	spin_unlock_bh(&dev->pno_lock);
-	schedule_delayed_work(&dev->pno_work,
-			      msecs_to_jiffies(req->delay ? req->delay * 1000u : first_ms));
+	schedule_delayed_work(&dev->pno_work, req->delay * HZ);
 	return 0;
 }
 
@@ -4737,7 +4787,7 @@ static int rf_2a4m1_cfg_sched_scan_stop(struct wiphy *wiphy,
 		return -EINVAL;
 	if (!READ_ONCE(dev->pno.active) || dev->pno.reqid != reqid)
 		return -ENOENT;
-	rf_2a4m1_pno_cancel_all(dev, false);
+	rf_2a4m1_pno_cancel_all(dev);
 	return 0;
 }
 
@@ -6253,6 +6303,7 @@ struct wiphy *rf_2a4m1_wiphy_alloc(struct device *parent)
 	wiphy->available_antennas_rx = 1;
 	wiphy->max_sched_scan_reqs = 1;
 	wiphy->max_sched_scan_ssids = RF_2A4M1_PNO_MAX_MATCHSETS;
+	wiphy->max_sched_scan_ie_len = RF_2A4M1_SCAN_IE_MAX;
 	wiphy->max_match_sets = RF_2A4M1_PNO_MAX_MATCHSETS;
 	wiphy->max_sched_scan_plans = RF_2A4M1_PNO_MAX_PLANS;
 	wiphy->max_sched_scan_plan_interval = 3600;
@@ -6445,7 +6496,7 @@ void rf_2a4m1_cfg80211_unregister(struct rf_2a4m1_dev *dev)
 	 * a scan still pending at unregister time). */
 	rf_2a4m1_scan_stop(dev);
 	rf_2a4m1_roc_cancel_all(dev);
-	rf_2a4m1_pno_cancel_all(dev, false);
+	rf_2a4m1_pno_cancel_all(dev);
 	rf_2a4m1_ibss_stop(dev);
 	rf_2a4m1_mesh_stop(dev);
 	rf_2a4m1_tdls_clear_all(dev);

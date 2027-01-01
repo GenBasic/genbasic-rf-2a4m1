@@ -619,7 +619,9 @@ struct rf_2a4m1_dev {
 	u64			ap_ptk_tx_pn[RF_2A4M1_AP_STA_MAX];	/* management, CCMP */
 	u64			ap_ptk_rx_pn[RF_2A4M1_AP_STA_MAX];
 	u64			ap_ptk_data_tx_pn[RF_2A4M1_AP_STA_MAX];	/* everything sent, GCMP */
-	u64			ap_ptk_data_rx_pn[RF_2A4M1_AP_STA_MAX];
+	struct rf_2a4m1_pn_replay ap_data_replay[RF_2A4M1_AP_STA_MAX];	/* per traffic class */
+	u64			ap_ptk_old_pn[RF_2A4M1_AP_STA_MAX];	/* highest under the key before */
+	unsigned long		ap_ptk_at[RF_2A4M1_AP_STA_MAX];		/* when this one came */
 	/* IGTK slots 4 and 5 (BIP-CMAC-128/256, BIP-GMAC-128/256; software offload). */
 	u8			ap_igtk[2][32];
 	u8			ap_igtk_cipher[2];
@@ -654,6 +656,8 @@ struct rf_2a4m1_dev {
 	struct rf_2a4m1_pno_ctx   pno;
 	spinlock_t		pno_lock;
 	struct delayed_work	pno_work;
+	struct cfg80211_sched_scan_request *pno_req;	/* cfg80211's, while pno.active */
+	bool			pno_hit;	/* the running sweep found a match */
 	struct rf_2a4m1_fw_wow_pat_ctx wow;
 	u8			wow_kek[16];
 	u8			wow_kck[16];
@@ -829,6 +833,7 @@ struct rf_2a4m1_dev {
 	struct delayed_work	scan_work;
 	spinlock_t		scan_lock;
 	struct cfg80211_scan_request *scan_req;	/* non-NULL while a scan runs */
+	struct cfg80211_sched_scan_request *scan_sched;	/* or while the scheduled scan sweeps */
 	unsigned int		scan_chan_idx;	/* next channel in scan_req->channels */
 	u16			scan_cur_freq;	/* MHz the sweep dwells on (0 = idle) */
 
@@ -1323,6 +1328,10 @@ int rf_2a4m1_ap_pmf_rx_open(struct rf_2a4m1_dev *dev, const u8 *frame, u16 len,
 			    u8 **out, u16 *out_len);
 void rf_2a4m1_roc_work(struct work_struct *w);
 void rf_2a4m1_pno_work(struct work_struct *w);
+static inline bool rf_2a4m1_sweeping(struct rf_2a4m1_dev *dev)
+{
+	return READ_ONCE(dev->scan_req) || READ_ONCE(dev->scan_sched);
+}
 void rf_2a4m1_usb_apply_tx_power_locked(struct rf_2a4m1_dev *dev);
 void rf_2a4m1_wow_wakeup_fire(struct rf_2a4m1_dev *dev,
 			      const struct rf_2a4m1_fw_wow_wakeup *wu);
