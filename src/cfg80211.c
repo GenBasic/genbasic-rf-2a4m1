@@ -5090,6 +5090,10 @@ static int rf_2a4m1_cfg_join_ibss(struct wiphy *wiphy, struct net_device *ndev,
 	if (!ndev->ieee80211_ptr ||
 	    ndev->ieee80211_ptr->iftype != NL80211_IFTYPE_ADHOC)
 		return -EOPNOTSUPP;
+	/* Fail closed: IBSS data TX is currently open-only; never silently
+	 * transmit plaintext when userspace requests a protected IBSS. */
+	if (params->privacy)
+		return -EOPNOTSUPP;
 	chan = params->chandef.chan;
 	if (!chan || chan->band != NL80211_BAND_2GHZ)
 		return -EINVAL;
@@ -5412,6 +5416,10 @@ void rf_2a4m1_mesh_preq_work(struct work_struct *work)
 	u8 preq_ie[64], body[80];
 	size_t preq_len = 0;
 	bool pending;
+
+	if (dev->state == RF_2A4M1_STATE_REMOVING ||
+	    READ_ONCE(dev->suspended))
+		return;
 
 	spin_lock_bh(&dev->mesh_path_lock);
 	pending = dev->mesh_preq_pending;
@@ -5806,6 +5814,10 @@ static int rf_2a4m1_cfg_join_mesh(struct wiphy *wiphy, struct net_device *ndev,
 		return -EINVAL;
 	if (!ndev->ieee80211_ptr ||
 	    ndev->ieee80211_ptr->iftype != NL80211_IFTYPE_MESH_POINT)
+		return -EOPNOTSUPP;
+	/* Fail closed: mesh data TX is currently open-only; never silently
+	 * transmit plaintext when userspace requests a secured 802.11s mesh. */
+	if (setup->is_secure)
 		return -EOPNOTSUPP;
 	chan = setup->chandef.chan;
 	if (!chan || chan->band != NL80211_BAND_2GHZ)
@@ -6345,6 +6357,7 @@ void rf_2a4m1_cfg80211_suspend_quiesce(struct rf_2a4m1_dev *dev)
 	cancel_delayed_work_sync(&dev->pno_work);
 	cancel_delayed_work_sync(&dev->ibss_bcn_work);
 	cancel_delayed_work_sync(&dev->mesh_bcn_work);
+	cancel_work_sync(&dev->mesh_preq_work);
 }
 
 void rf_2a4m1_cfg80211_resume_works(struct rf_2a4m1_dev *dev)
